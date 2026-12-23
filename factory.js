@@ -1,5 +1,7 @@
 // Isolated Qt WebEngine application world.
 async function fangguoPage(cmd) {
+  // 硬闸：只有真实提交路径显式带 allowSubmit 才允许按「审核并生成批次」，页面层无法在模拟态误点。
+  if(cmd.op==="submit"&&cmd.allowSubmit!==true)return {error:"未获得提交授权，已阻止审核并生成批次"};
   const sleep=ms=>new Promise(resolve=>setTimeout(resolve,ms));
   const all=(q,root=document)=>Array.from(root.querySelectorAll(q)).filter(e=>e.getClientRects().length&&getComputedStyle(e).visibility!=="hidden");
   const text=e=>(e?.innerText||"").trim();
@@ -165,6 +167,29 @@ async function fangguoPage(cmd) {
     guard();
     return Array.from(map.values()).sort((a,b)=>Number(a.序号)-Number(b.序号));
   }
+  async function uncheck(codes){
+    const expected=new Set(codes),root=list();
+    for(let pass=0;pass<2;pass++){
+      root.scrollTop=pass===0 ? 0 : root.scrollHeight;
+      for(let i=0;i<80;i++){
+        guard();
+        await sleep(i===0 ? 300 : 120);
+        for(const {d,el} of visibleRows()){
+          if(!expected.has(d.条码))continue;
+          const box=el.querySelector("input[type=checkbox]");
+          if(!box)fail("无法核对勾选状态");
+          if(!box.checked)continue;
+          click(el.querySelector("label.el-checkbox"));
+          await sleep(60);
+        }
+        if(selected()===0)return {released:true};
+        const y=root.scrollTop;
+        root.scrollTop+=Math.max(40,root.clientHeight*(pass===0 ? 0.52 : 0.31));
+        if(root.scrollTop===y){await sleep(300);if(selected()===0)return {released:true};break}
+      }
+    }
+    fail("仍有勾选，请手动取消后再继续");
+  }
   async function query(){
     if(selected()!==0)fail("请先取消页面上的订单勾选");
     const mat=material(),col=color();
@@ -280,6 +305,10 @@ async function fangguoPage(cmd) {
         await sleep(250);
       }
       await verifySelection(true);return {ready:true};
+    }
+    if(cmd.op==="release"){
+      if(selected()===0)return {released:true};
+      return await uncheck(cmd.codes||[]);
     }
     if(cmd.op==="submit"){
       await verifySelection();

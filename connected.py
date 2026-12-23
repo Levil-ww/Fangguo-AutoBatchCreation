@@ -188,6 +188,14 @@ class ConnectedERP:
             raise ValueError("未完成勾选")
         self.prepared = args
 
+    def release(self, b):
+        """模拟演示勾选后取消勾选；真实提交路径不经过这里。"""
+        self.check()
+        self.stage = "取消模拟勾选"
+        if not self.call("release", codes=[x.code for x in b]).get("released"):
+            raise ValueError("未取消勾选")
+        self.prepared = None
+
     def submit(self, b, key):
         self.check()
         self.stage = "提交并核验批次"

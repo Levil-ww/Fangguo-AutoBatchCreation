@@ -4,6 +4,13 @@ from collections import defaultdict
 import sqlite3, json
 
 
+FINISHED_GROUPS = (("防辣椒油", "吸水皮革", "双面格"), ("定制", "有机硅"))
+
+
+def finished_group(material):
+    return next((group for group in FINISHED_GROUPS if material in group), (material,))
+
+
 @dataclass
 class Rule:
     reason: str = "单件"
@@ -18,8 +25,16 @@ class Rule:
     node: bool = False
     finished_kind: str = ""
 
+    batch_materials: str = ""
+
+    @property
+    def grouped_finished(self):
+        return self.reason == "成品" and self.node and not self.morning
+
     @property
     def label(self):
+        if self.grouped_finished:
+            return "成品 · " + (self.batch_materials or "按材质分组 · 不限单多和颜色")
         if (self.morning or self.node) and self.reason == "成品":
             return f"成品 · {self.finished_kind or '不限单多'} · 不限材质和颜色"
         return " · ".join((self.reason, self.materials, self.colors or "不限颜色"))
@@ -29,6 +44,12 @@ class Rule:
         return "货架成品" if self.reason == "成品" else "生产"
 
     def for_items(self, items):
+        if self.grouped_finished and items:
+            present = {x.material for x in items}
+            labels = ["、".join(m or "未标注材质" for m in group if m in present)
+                      for group in sorted({finished_group(m) for m in present},
+                                          key=group_priority)]
+            return replace(self, batch_materials=" / ".join(labels))
         if self.reason == "成品" or not items:
             return self
         present = {x.material for x in items}
@@ -160,6 +181,14 @@ def count(batch):
     return sum(i.qty for i in batch)
 
 
+def group_priority(group):
+    return (FINISHED_GROUPS.index(group) if group in FINISHED_GROUPS else len(FINISHED_GROUPS), group)
+
+
+def batch_key(index, rule, item):
+    return (index, finished_group(item.material)) if rule.grouped_finished else index
+
+
 def plan(items, rules, now, urgent=60, blocked=(), period=None, limits=None, merged=()):
     groups = defaultdict(list)
     seen = {}
@@ -190,7 +219,11 @@ def plan(items, rules, now, urgent=60, blocked=(), period=None, limits=None, mer
             continue
         for n, r in enumerate(rules):
             if r.enabled and all(r.matches(x) for x in g):
-                pools[n].append(g)
+                keys = {batch_key(n, r, x) for x in g}
+                if len(keys) != 1:
+                    skipped.append(key)
+                    break
+                pools[keys.pop()].append(g)
                 break
         else:
             skipped.append(key)
@@ -205,13 +238,18 @@ def plan(items, rules, now, urgent=60, blocked=(), period=None, limits=None, mer
 
     batches = []
     waiting = []
-    for n, r in enumerate(rules):
+    def pool_order(key):
+        return (key[0], group_priority(key[1])) if isinstance(key, tuple) else (key, (0, ()))
+
+    for pool in sorted(pools, key=pool_order):
+        n = pool[0] if isinstance(pool, tuple) else pool
+        r = rules[n]
         if r.morning and r.reason == "单件":
             batches.extend((n, b) for b in morning_batches(sorted(pools[n], key=priority), r))
             continue
         b = []
-        remaining = limits.get(n) if limits is not None else None
-        for g in sorted(pools[n], key=priority):
+        remaining = limits.get(pool, limits.get(n)) if limits is not None else None
+        for g in sorted(pools[pool], key=priority):
             if remaining is not None:
                 if count(g) > remaining:
                     waiting.extend(g)
@@ -242,11 +280,18 @@ def plan(items, rules, now, urgent=60, blocked=(), period=None, limits=None, mer
 
 
 class Store:
+    """历史清理约束：任何清理入口都只能删除 status <> '待核实' 的记录。
+    待核实记录仍持有 reserved 条码锁，删掉会永久拦截这些条码且没有入口解除。"""
+
+    # 待核实是真实提交的结果；模拟、演示由人工补录真实批次号，共用同一收尾流程。
+    OPEN_STATUS = ("待核实", "模拟", "演示")
+
     def __init__(self, path):
         self.db = sqlite3.connect(path)
         self.db.executescript(
             """create table if not exists settings(k text primary key,v text);
         create table if not exists history(id integer primary key,ts text, status text, batch text, details text);
+        create index if not exists history_ts on history(ts);
         create table if not exists reserved(code text primary key,job integer);"""
         )
 
@@ -306,11 +351,25 @@ class Store:
     def finish(self, job, no):
         with self.db:
             self.db.execute(
-                "update history set status=?,batch=? where id=? and status='待核实'",
-                ("已核实" if no else "已确认未创建", no, job),
+                "update history set status=?,batch=? where id=? and status in (?,?,?)",
+                ("已核实" if no else "已确认未创建", no, job, *self.OPEN_STATUS),
             )
             if not no:
                 self.db.execute("delete from reserved where job=?", (job,))
+
+    def history_days(self):
+        return self.db.execute(
+            "select substr(ts,1,10) as day,count(*) from history group by day order by day desc"
+        ).fetchall()
+
+    def history(self, day=None, limit=500):
+        where, args = ("where substr(ts,1,10)=?", (day,)) if day else ("", ())
+        return self.db.execute(
+            "select id,ts,status,batch,details,"
+            "row_number() over (partition by substr(ts,1,10) order by id) as seq "
+            f"from history {where} order by id desc limit {limit}",
+            args,
+        ).fetchall()
 
 
 def demo(now):

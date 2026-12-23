@@ -86,7 +86,7 @@ def confirm(parent, title, desc):
 class Window(QWidget):
     def __init__(self, root):
         super().__init__()
-        self.setWindowTitle("方果自动建批  ·  工厂端    0.4.6  内置版")
+        self.setWindowTitle("方果自动建批  ·  工厂端    0.4.8  内置版")
         self.resize(1170, 825)
         self.store = Store(root / "jobs.db")
         saved = self.store.get("followup_rules", None)
@@ -115,6 +115,7 @@ class Window(QWidget):
         self.webstate = QLabel("网页 · 未检测")
         self.apistate = QLabel("API · 未测试")
         self.worker.session.connect(self.set_session)
+        self.worker.sync_ready.connect(self.synced)
         self.worker.api_state.connect(lambda s: self.apistate.setText("API · " + s))
         self.root = root
         self.browser = None
@@ -205,7 +206,8 @@ class Window(QWidget):
         self.console = QPlainTextEdit()
         self.console.setReadOnly(True)
         self.worker.actual_rule.connect(self.show_actual_rule)
-        self.worker.result.connect(self.set_result)
+        self.worker.result.connect(self.query_result)
+        self.worker.finished_rows.connect(self.show_finished_rows)
         self.worker.summary.connect(self.summary.setText)
         self.action = None
         self.reset_results("待执行")
@@ -246,15 +248,20 @@ class Window(QWidget):
         rl.addWidget(self.rt)
         rl.addWidget(
             QLabel(
-                "仅早班生产选择标准。后续生产按材质和单多件，成品只查一次。重复材质按同类首条启用规则执行。"
+                "仅早班生产选择标准。后续生产按材质和单多件，成品只查一次，按材质分组。重复材质按同类首条启用规则执行。"
             )
         )
         hl = page("建批记录")
+        self.day = QComboBox()
+        self.day.currentIndexChanged.connect(lambda _: self.history())
         row(
             hl,
+            "日期",
+            self.day,
             button("刷新", self.history),
             button("查看明细", self.detail),
             None,
+            button("同步批次号", self.sync_batches),
             button("核实已创建", lambda: self.resolve(True)),
             button("确认未创建并解除锁定", lambda: self.resolve(False)),
         )
@@ -288,7 +295,7 @@ class Window(QWidget):
 
     def boot_label(self):
         factory = self.store.get("boot_factory", "")
-        self.boot.setText(f"关闭启动提交（工厂 {factory}）" if factory else "开启启动自动提交")
+        self.boot.setText(f"关闭启动自动模拟（工厂 {factory}）" if factory else "开启启动自动模拟")
 
     def configure_boot(self):
         if self.busy or self.schedule:
@@ -300,9 +307,9 @@ class Window(QWidget):
             factory = self.worker.factory_id
             key = self.key.text().strip()
             if not key or not factory or "已登录" not in self.webstate.text():
-                return QMessageBox.warning(self, "启动提交", "请先登录工厂并填写官方 API Key")
-            if not confirm(self, "开启启动自动提交",
-                           f"工厂 {factory}，将用 Windows 当前用户加密保存 Key。下次起每次打开程序，登录后按网页推单日期自动按时段审核并真实建批（08:20 起不限颜色）。"):
+                return QMessageBox.warning(self, "启动自动模拟", "请先登录工厂并填写官方 API Key")
+            if not confirm(self, "开启启动自动模拟",
+                           f"工厂 {factory}，将用 Windows 当前用户加密保存 Key。下次起每次打开程序，登录后按网页推单日期自动模拟运行，不再自动真实建批。真实建批请手动执行。"):
                 return
             import win32crypt
             secret = win32crypt.CryptProtectData(key.encode(), "FangguoBatch", None, None, None, 1)
@@ -327,33 +334,54 @@ class Window(QWidget):
         self.auto_pending = False
         factory = self.store.get("boot_factory", "")
         self.tabs.setCurrentIndex(0)
-        key = ""
-        if factory:
-            try:
-                import win32crypt
-                key = win32crypt.CryptUnprotectData(bytes.fromhex(self.store.get("boot_secret", "")),
-                                                    None, None, None, 1)[1].decode()
-            except Exception:
-                self.state.setText("启动密钥不可用，请关闭并重新开启启动提交")
-                return
-        self.start(shift_action(datetime.now()), (2 if factory else 0, key, factory))
+        self.log(
+            "启动后只做模拟运行，不自动审核建批"
+            + (f"（绑定工厂 {factory}）" if factory else "")
+            + "。真实建批请在运行控制手动执行。"
+        )
+        self.start(shift_action(datetime.now()), (0, "", ""))
 
     def reset_results(self, label, rules=None):
         self.caption.setText(label)
-        self.names = [
-            r.label
-            for r in (self.rules if rules is None else rules)
-            if r.enabled
-        ]
-        self.stats.setText(f"本轮 {len(self.names)} 条规则 · 跟随网页日期")
+        self.names = []
+        self.row_ranges = []
+        for r in (self.rules if rules is None else rules):
+            if not r.enabled:
+                continue
+            labels = (["成品 · " + "、".join(group) for group in FINISHED_GROUPS]
+                      if r.grouped_finished else [r.label])
+            self.row_ranges.append(range(len(self.names), len(self.names) + len(labels)))
+            self.names.extend(labels)
+        self.stats.setText(f"本轮 {len(self.row_ranges)} 条规则 · 跟随网页日期")
         self.results.setRowCount(len(self.names))
         for i in range(len(self.names)):
             self.set_result(i, None, "待查询", "")
         self.note.setText("点击结果行查看详情。未获取表示查询未完成。")
 
+    def query_result(self, index, counts, status, detail):
+        for row in self.row_ranges[index]:
+            self.set_result(row, counts, status, detail)
+
+    def show_finished_rows(self, index, entries):
+        span = self.row_ranges[index]
+        delta = len(entries) - len(span)
+        for _ in range(max(0, delta)):
+            self.results.insertRow(span.stop)
+        for _ in range(max(0, -delta)):
+            self.results.removeRow(span.start)
+        self.names[span.start:span.stop] = [entry[0] for entry in entries]
+        self.row_ranges[index] = range(span.start, span.stop + delta)
+        for j in range(index + 1, len(self.row_ranges)):
+            old = self.row_ranges[j]
+            self.row_ranges[j] = range(old.start + delta, old.stop + delta)
+        for row, (_, counts, status, detail) in zip(self.row_ranges[index], entries):
+            self.set_result(row, counts, status, detail)
+
     def show_actual_rule(self, i, label):
+        i = self.row_ranges[i].start
         self.names[i] = label
         self.results.item(i, 0).setText(label)
+        self.results.item(i, 0).setToolTip(label)
 
     def set_result(self, i, counts, status, detail):
         values = [
@@ -555,17 +583,32 @@ class Window(QWidget):
         self.rt.selectRow(i)
 
     def history(self):
-        self.records = self.store.db.execute(
-            "select * from history order by id desc limit 500"
-        ).fetchall()
+        self.refresh_days()
+        self.records = self.store.history(self.day.currentData())
         fill(
             self.ht,
             [
-                [j, t, s, no, d["rule"]["reason"], d["total"], d["layout"]]
-                for j, t, s, no, data in self.records
+                [seq, t, s, no, d["rule"]["reason"] + (" · " + d["rule"]["batch_materials"] if d["rule"].get("batch_materials") else ""), d["total"], d["layout"]]
+                for _, t, s, no, data, seq in self.records
                 for d in [json.loads(data)]
             ],
         )
+
+    def refresh_days(self):
+        today = datetime.now().strftime("%Y-%m-%d")
+        days = self.store.history_days()
+        counts = dict(days)
+        keep = self.day.currentData() if self.day.count() else today
+        options = [(f"全部 · {sum(counts.values())} 条", "")]
+        options.append((f"今天 · {counts.get(today, 0)} 条", today))
+        options += [(f"{d} · {n} 条", d) for d, n in days if d != today]
+        self.day.blockSignals(True)
+        self.day.clear()
+        for text, value in options:
+            self.day.addItem(text, value)
+        index = self.day.findData(keep)
+        self.day.setCurrentIndex(index if index >= 0 else self.day.findData(today))
+        self.day.blockSignals(False)
 
     def detail(self):
         i = self.ht.currentRow()
@@ -584,12 +627,19 @@ class Window(QWidget):
 
     def resolve(self, ok):
         i = self.ht.currentRow()
-        if i < 0 or self.busy or self.schedule or self.records[i][2] != "待核实":
+        if i < 0:
+            return
+        status = self.records[i][2]
+        if self.busy or self.schedule or status not in self.store.OPEN_STATUS:
             return
         no = ""
         if ok:
             no, yes = QInputDialog.getText(
-                self, "核实结果", "请输入已核对全部条码的批次号"
+                self,
+                "核实结果",
+                "请输入已核对全部条码的批次号"
+                if status == "待核实"
+                else "请输入本条模拟记录对应的真实批次号（人工补录，不会提交审核）",
             )
             if not yes or not no.strip():
                 return
@@ -598,6 +648,43 @@ class Window(QWidget):
         ):
             return
         self.store.finish(self.records[i][0], no.strip())
+        self.history()
+
+    def sync_batches(self):
+        if self.busy or self.schedule:
+            return self.log("请先停止任务")
+        if not self.key.text().strip():
+            return QMessageBox.warning(
+                self, "同步批次号", "请先在「运行控制」填写工厂 API Key，仅用于只读反查批次号。"
+            )
+        i = self.ht.currentRow()
+        picked = [self.records[i]] if i >= 0 else self.records
+        jobs = [
+            (job, ts, [(x["order"], x["code"]) for x in json.loads(data)["items"]])
+            for job, ts, _, no, data, _ in picked
+            if not no
+        ]
+        if not jobs:
+            return self.log("同步批次号 · 当前视图没有待补录批次号的记录")
+        if not confirm(
+            self,
+            "同步批次号",
+            f"从方果开放接口按订单号和条码只读反查批次号，回填 {len(jobs)} 条记录。\n"
+            "不提交审核、不修改订单状态，查不到或匹配到多个批次号的记录保持原状。",
+        ):
+            return
+        self.log(f"同步批次号 · 只读反查 {len(jobs)} 条记录")
+        self.worker.queue.put(("sync", jobs, self.key.text().strip()))
+
+    def synced(self, ready, note):
+        for job, no in ready:
+            self.store.finish(job, no)
+        if ready:
+            self.log(f"同步批次号 · 已回填 {len(ready)} 条")
+        elif not note:
+            self.log("同步批次号 · 未匹配到批次号，记录保持原状")
+        if note:
+            self.log("同步批次号 · " + note)
         self.history()
 
     def choose_counts(self, entries):
@@ -674,7 +761,7 @@ class Window(QWidget):
         d = QDialog(self)
         d.setWindowTitle("早班后自动模拟 · 本日有效")
         layout = QVBoxLayout(d)
-        layout.addWidget(QLabel("每行可填多个时间，如 09:30,13:20。留空不运行。成品忽略材质，生产不限颜色。"))
+        layout.addWidget(QLabel("每行可填多个时间，如 09:30,13:20。留空不运行。成品自动分组，生产不限颜色。"))
         grid = QGridLayout()
         layout.addLayout(grid)
         controls = []
@@ -706,7 +793,7 @@ class Window(QWidget):
                 self.arm_nodes()
             d.accept()
 
-        layout.addWidget(QLabel("早班完成后自动模拟后续节点。单件和多件各自成批，成品统一建批。"))
+        layout.addWidget(QLabel("早班完成后自动模拟后续节点。单件和多件各自成批，成品按材质分组建批。"))
         row(layout, button("新增一行", lambda: add(["", "", "单件"])), None,
             button("保存节点", save, True))
         d.exec()
@@ -814,7 +901,7 @@ class Window(QWidget):
         if not success:
             if self.action in ("run", "demo", "morning", "node"):
                 for i in range(self.results.rowCount()):
-                    if self.results.item(i, 3).text() in ("待查询", "查询中"):
+                    if self.results.item(i, 3).text() in ("待查询", "查询中", "核对中"):
                         self.set_result(i, None, "未完成", "任务提前中止")
                 self.summary.setText("本轮已中止，请查看详细日志。")
             self.stop()
