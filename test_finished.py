@@ -1,7 +1,8 @@
 from unittest import TestCase
 from unittest.mock import Mock
+from dataclasses import replace
 from datetime import datetime
-from engine import morning_rules, plan, followup_rules
+from engine import Item, Rule, morning_rules, plan, followup_rules, cross_rule_ready
 from connected import ConnectedERP
 
 
@@ -60,3 +61,45 @@ class Finished(TestCase):
         self.e.call = Mock(return_value=dict(rows=self.rows))
         with self.assertRaises(ValueError):
             self.e.query(multiple)
+
+    def test_single_partner_lookup(self):
+        fin = dict(self.rows[0], 总件数="2")
+        partner = dict(fin, 挂起状态="单件", 商品类型="半成品", 单多="单件", 条码="single-1")
+        self.e.call = Mock(
+            side_effect=lambda op, rule: dict(rows=[partner] if rule["reason"] == "单件" else [fin])
+        )
+        self.assertEqual([(x.order, x.ok) for x in self.e.query(self.r)], [("0", True)])
+
+    def test_cross_rule_batch(self):
+        now = datetime(2026, 12, 23, 13, 46)
+        prod = Item("O", "A", "单件", "双面格", "", 1, now, ok=False, partial=True, order_total=2)
+        fin = Item("O", "B", "成品", "", "", 1, now, ok=False, partial=True, order_total=2)
+        rules = [followup_rules([Rule(reason="单件", materials="双面格", minimum=1)])[0], self.r]
+        merged = cross_rule_ready([prod, fin], {0: [prod], 1: [fin]})
+        self.assertEqual(merged, {"O"})
+        batches, waiting, skipped = plan([prod, fin], rules, now, merged=merged)
+        self.assertEqual([(i, b[0].code) for i, b in batches], [(0, "A"), (1, "B")])
+        self.assertTrue(all(len({x.reason for x in b}) == 1 for _, b in batches))
+        self.assertEqual((waiting, skipped), ([], []))
+
+    def test_cross_rule_keeps_locked(self):
+        now = datetime(2026, 12, 23, 13, 46)
+        prod = Item("O", "A", "单件", "双面格", "", 1, now, ok=False, partial=True, order_total=2)
+        fin = Item("O", "B", "成品", "", "", 1, now, ok=False, partial=True, order_total=2)
+        locked = replace(fin, partial=False)
+        merged = cross_rule_ready([prod, locked], {0: [prod], 1: [locked]})
+        self.assertEqual(merged, set())
+        rules = [followup_rules([Rule(reason="单件", materials="双面格", minimum=1)])[0], self.r]
+        self.assertEqual(plan([prod, locked], rules, now, merged=merged)[0], [])
+
+    def test_cross_rule_same_layout_waits(self):
+        now = datetime(2026, 12, 23, 13, 46)
+        grid = Item("O", "A", "单件", "双面格", "", 1, now, ok=False, partial=True, order_total=2)
+        leather = Item("O", "B", "单件", "吸水皮革", "", 1, now, ok=False, partial=True, order_total=2)
+        rules = [
+            followup_rules([Rule(reason="单件", materials="双面格", minimum=1)])[0],
+            followup_rules([Rule(reason="单件", materials="吸水皮革", minimum=1)])[0],
+        ]
+        merged = cross_rule_ready([grid, leather], {0: [grid], 1: [leather]})
+        self.assertEqual(merged, {"O"})
+        self.assertEqual(plan([grid, leather], rules, now, merged=merged)[0], [])

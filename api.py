@@ -82,7 +82,9 @@ def enrich(items, rows, partners=None):
             )
             and t.get("dfStatus") not in (4, 5)
         )
-        out.append(replace(x, qty=qty, deadline=deadline, ok=x.ok and ok))
+        out.append(
+            replace(x, qty=qty, deadline=deadline, ok=x.ok and ok, partial=x.partial and ok)
+        )
     totals = {}
     for x in out:
         totals[x.order] = totals.get(x.order, 0) + x.qty

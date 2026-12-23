@@ -1,5 +1,5 @@
 from unittest import TestCase
-from order_rows import parse, incomplete
+from order_rows import parse, incomplete, gaps
 from engine import plan, Rule, count
 from datetime import datetime
 
@@ -41,3 +41,10 @@ class BarcodeTests(TestCase):
         self.d.append(dict(self.d[0], 订单号="B"))
         with self.assertRaises(ValueError):
             self.plan()
+
+    def test_gaps(self):
+        self.assertEqual(gaps(self.d), {"A": 1})
+        self.assertEqual(gaps(self.d, {"A": {"900": 3}}), {})
+        item = parse(self.d, "多件")[0]
+        self.assertTrue(item.partial)
+        self.assertIn("还差 1 张", item.exclusion)

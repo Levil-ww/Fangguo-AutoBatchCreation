@@ -173,6 +173,7 @@ class Worker(QThread):
         failed = 0
         production = []
         excluded_orders = []
+        merged = set()
         if live:
             items = []
             if isinstance(self.erp, ConnectedERP):
@@ -254,8 +255,9 @@ class Worker(QThread):
                     if not found
                     else (f"排除 {excluded} 条" if excluded else "通过")
                 )
-                partial = self.erp.partial if isinstance(self.erp, ConnectedERP) else 0
-                detail = f"已识别 {self.erp.counts[1]} 张，{partial} 单与整单总件数不符，暂不拆单。"
+                gaps = self.erp.gaps if isinstance(self.erp, ConnectedERP) else {}
+                partial = len(gaps)
+                detail = f"已识别 {self.erp.counts[1]} 张，{partial} 单条码数与网页总件数不符。"
                 if excluded:
                     details = []
                     for x in found:
@@ -269,8 +271,8 @@ class Worker(QThread):
                     status = f"型号暂缓 {held} 张"
                     detail += " 10:30 前排除裁剪有图或缺少型号的订单。"
                 if partial:
-                    status = f"{partial} 单本筛选未齐 · 暂缓"
-                    notices[i] = (self.erp.counts, partial, detail)
+                    status = f"整单未齐（暂缓） {partial} 单"
+                    notices[i] = (self.erp.counts, gaps, detail)
                 results[i] = found
                 self.result.emit(
                     i,
@@ -288,7 +290,7 @@ class Worker(QThread):
                 )
                 items.extend(found)
             extra = defaultdict(list)
-            complete = defaultdict(int)
+            crossing = defaultdict(dict)
             enabled = [r for r in rules if r.enabled]
             for order, parts, state, seen, totals in cross_rule_orders(results):
                 labels = "；".join(f"{enabled[j].label}：{', '.join(part)}" for j, part in parts.items())
@@ -296,15 +298,37 @@ class Worker(QThread):
                 outcome = "按生产和成品分别核对" if len(layouts) == 2 else "按同类整单核对"
                 info = f"订单 {order} · {state} {seen}/{'、'.join(map(str, totals))} · {labels} · {outcome}"
                 log(info)
-                for j in parts:
+                for j, part in parts.items():
                     extra[j].append(info)
                     if state == "跨规则已找齐":
-                        complete[j] += 1
-            for j in extra:
-                if j in notices:
-                    counts, partial, detail = notices[j]
-                    status = f"暂缓 {partial} 单 · 跨规则齐 {complete[j]} 单"
-                    self.result.emit(j, counts, status, "；".join(extra[j] + [detail]))
+                        crossing[j][order] = (len(part), totals)
+            merged = cross_rule_ready(items, results)
+            if merged:
+                log(
+                    f"跨规则已找齐（待合并） {len(merged)} 单，按整单参与分批，生产与货架成品分别成批 · "
+                    + "、".join(sorted(merged))
+                )
+            for j, (counts, gaps, detail) in notices.items():
+                held = [order for order in sorted(gaps) if order not in merged]
+                found = [order for order in sorted(gaps) if order in merged]
+                states = []
+                if held:
+                    states.append(f"整单未齐（暂缓） {len(held)} 单")
+                if found:
+                    states.append(f"跨规则已齐（待合并） {len(found)} 单")
+                if not states:
+                    continue
+                if held:
+                    detail = "整单未齐（暂缓）：" + "、".join(
+                        f"订单 {order}（还差 {gaps[order]} 张）" for order in held
+                    ) + "。" + detail
+                if found:
+                    detail += "；跨规则已齐（待合并）：" + "、".join(
+                        f"订单 {order}（本类 {crossing[j][order][0]} 张 / 整单 "
+                        f"{'、'.join(map(str, crossing[j][order][1]))} 张，还差 0 张）"
+                        for order in found
+                    ) + "。"
+                self.result.emit(j, counts, " · ".join(states), "；".join(extra[j] + [detail]))
         else:
             mode = 0
             items = demo(now)
@@ -321,7 +345,7 @@ class Worker(QThread):
         limits = None
         if choose and action == "run":
             rules = [replace(r, minimum=1) for r in rules]
-            available, _, _ = plan(items, rules, now, urgent, blocked, period)
+            available, _, _ = plan(items, rules, now, urgent, blocked, period, merged=merged)
             counts = defaultdict(int)
             for index, batch in available:
                 counts[index] += count(batch)
@@ -335,7 +359,7 @@ class Worker(QThread):
                     raise InterruptedError("取消数量选择")
                 limits = self.limits
         batches, waiting, skipped = plan(
-            items, rules, now, urgent, blocked, period, limits
+            items, rules, now, urgent, blocked, period, limits, merged
         )
         remaining = batches
         if action == "morning":
@@ -346,11 +370,20 @@ class Worker(QThread):
             split = "   ".join(f"{name} {size}" for name, size in zip(
                 ("吸水皮革", rules[1].materials, "成品单件", "成品多件"), sizes))
             log("各批张数 · " + split)
+        by_order = defaultdict(list)
+        for x in items:
+            by_order[x.order].append(x)
+        short = {order for order in skipped if any(x.partial and not x.ok for x in by_order[order])}
+        waiting_merge = {order for order in skipped if order in merged} - short
+        other = set(skipped) - short - waiting_merge
         log(
-            f"计划 {len(batches)} 批   ·   等待 {count(waiting)} 张   ·   排除或未匹配 {len(skipped)} 单"
+            f"计划 {len(batches)} 批   ·   等待 {count(waiting)} 张   ·   "
+            f"整单未齐（暂缓）{len(short)} 单   ·   跨规则已齐（待合并）{len(waiting_merge)} 单   ·   "
+            f"其他排除 {len(other)} 单"
         )
         self.summary.emit(
-            f"计划 {len(batches)} 批   ·   等待 {count(waiting)} 张   ·   跳过 {failed} 条规则"
+            f"计划 {len(batches)} 批   ·   等待 {count(waiting)} 张   ·   "
+            f"暂缓 {len(short)} 单   ·   待合并 {len(waiting_merge)} 单   ·   跳过 {failed} 条规则"
             + ("   ·   " + split if action == "morning" else "")
             + ("   ·   仅网页核对" if live and not rows else "")
         )

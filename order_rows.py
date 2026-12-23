@@ -13,7 +13,7 @@ def date(s):
 def parse(rows, reason, api_rows=None, partners=None):
     result = []
     seen = {}
-    pending = incomplete_orders(rows, partners)
+    gaps_ = gaps(rows, partners)
     visible = {}
     for row in rows:
         visible.setdefault(row["订单号"], set()).add(row["条码"].strip())
@@ -50,8 +50,14 @@ def parse(rows, reason, api_rows=None, partners=None):
                 raise ValueError("重复条码对应不同明细")
             continue
         seen[code] = d
-        if d["订单号"] in pending:
-            issues.append(f"本筛选命中 {len(visible[d['订单号']])} 个完整条码，网页总件数 {d.get('总件数') or '未知'}")
+        partial = not issues and d["订单号"] in gaps_
+        if d["订单号"] in gaps_:
+            other = len((partners or {}).get(d["订单号"], {}))
+            issues.append(
+                f"本筛选命中 {len(visible[d['订单号']])} 个完整条码"
+                + (f"，补查 {other} 个" if other else "")
+                + f"，网页总件数 {d.get('总件数') or '未知'}，还差 {gaps_[d['订单号']]} 张"
+            )
         result.append(
             Item(
                 d["订单号"],
@@ -67,6 +73,7 @@ def parse(rows, reason, api_rows=None, partners=None):
                 d.get("型号", ""),
                 "，".join(issues),
                 int(d["总件数"]) if d.get("总件数") else None,
+                partial,
             )
         )
     if api_rows is not None:
@@ -76,7 +83,8 @@ def parse(rows, reason, api_rows=None, partners=None):
     return result
 
 
-def incomplete_orders(rows, partners=None):
+def gaps(rows, partners=None):
+    """按订单号返回仍缺的张数：网页总件数 - 本筛选及补查到的完整条码数。"""
     groups = {}
     for d in rows:
         codes, totals = groups.setdefault(d["订单号"], (set(), set()))
@@ -84,6 +92,7 @@ def incomplete_orders(rows, partners=None):
         total = d.get("总件数", "")
         if total:
             totals.add(int(total))
+    result = {}
     for order, (codes, totals) in groups.items():
         other = (partners or {}).get(order, {})
         if codes.intersection(other):
@@ -91,11 +100,13 @@ def incomplete_orders(rows, partners=None):
         if totals and other:
             codes.update(other)
             totals.update(other.values())
-    return {
-        key
-        for key, (codes, totals) in groups.items()
-        if totals and totals != {len(codes)}
-    }
+        if totals and totals != {len(codes)}:
+            result[order] = max(max(totals) - len(codes), 0)
+    return result
+
+
+def incomplete_orders(rows, partners=None):
+    return set(gaps(rows, partners))
 
 
 def incomplete(rows):

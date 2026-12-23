@@ -60,6 +60,7 @@ class Item:
     model: str = ""
     exclusion: str = ""
     order_total: int | None = None
+    partial: bool = False  # 只差本筛选可见条码，状态与接口核验已通过
 
 
 def cross_rule_orders(results):
@@ -82,6 +83,21 @@ def cross_rule_orders(results):
         else:
             state = "跨规则件数冲突"
         yield order, parts, state, len(codes), sorted(totals)
+
+
+def cross_rule_ready(items, results):
+    """跨规则已找齐的整单放宽为可分批，口径由「本筛选整单齐」改为「跨规则整单齐」。
+    只认仅因本筛选缺码的明细：任一明细带状态异常或接口锁单时整单不放宽。
+    放宽后仍由 plan 按 (订单号, 是否成品) 分组，生产与货架成品不会进入同一批。"""
+    complete = {
+        order
+        for order, _, state, _, _ in cross_rule_orders(results)
+        if state == "跨规则已找齐"
+    }
+    groups = defaultdict(list)
+    for x in items:
+        groups[x.order].append(x)
+    return {order for order in complete if all(x.ok or x.partial for x in groups[order])}
 
 
 def held_model(x, now):
@@ -144,7 +160,7 @@ def count(batch):
     return sum(i.qty for i in batch)
 
 
-def plan(items, rules, now, urgent=60, blocked=(), period=None, limits=None):
+def plan(items, rules, now, urgent=60, blocked=(), period=None, limits=None, merged=()):
     groups = defaultdict(list)
     seen = {}
     for x in items:
@@ -160,7 +176,8 @@ def plan(items, rules, now, urgent=60, blocked=(), period=None, limits=None):
     skipped = []
     for (key, _), g in groups.items():
         if any(
-            not x.ok or held_model(x, now)
+            (not x.ok and not (x.partial and x.order in merged))
+            or held_model(x, now)
             or (
                 not period[0] <= x.pushed <= period[1]
                 if period
