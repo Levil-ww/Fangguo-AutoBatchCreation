@@ -128,5 +128,5 @@ class Tests(unittest.TestCase):
                 + "".join(f"<td>{s}</td>" for s in data)
                 + "</tr></table></div></div>"
             )
-            self.assertEqual(parse(e.grid(), "单件"), [item(1)])
+            self.assertEqual(parse(e.grid(), "单件"), [item(1, order_total=1)])
             b.close()

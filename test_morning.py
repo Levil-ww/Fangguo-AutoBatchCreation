@@ -1,7 +1,7 @@
 from datetime import datetime
 from unittest import TestCase
 from unittest.mock import Mock, patch
-from engine import Item, Store, morning_rules, plan
+from engine import Item, Store, morning_rules, plan, shift_action
 from worker import Worker
 
 now = datetime.now()
@@ -33,6 +33,7 @@ class Morning(TestCase):
                 result = [Item("m","a","成品","双面格","定制",1,now,kind="多件",model="定制"),
                           Item("m","b","成品","吸水皮革","标准",1,now,kind="多件",model="定制"),
                           Item("s","c","成品","防辣椒油","定制",1,now,kind="单件",model="标准")]
+                result = [x for x in result if r.matches(x)]
             elif r.materials == "吸水皮革":
                 result = singles("吸水皮革", 165)
             else:
@@ -47,7 +48,7 @@ class Morning(TestCase):
         with patch("worker.api.fetch", return_value={}):
             w.execute("morning", morning_rules(), 2, "dummy", 60)
         self.assertEqual(events, ["单件","单件",("",83),("",82),("",79),("",79),
-                                  "成品",("多件",3)])
+                                  "成品","成品",("单件",1),("多件",2)])
         self.assertEqual(len(w.store.blocked()),326)
 
 class Startup(TestCase):
@@ -65,14 +66,14 @@ class Startup(TestCase):
                 window.auto_pending = True
                 window.startup()
                 window.startup()
-                window.start.assert_called_once_with("morning", (0, "", ""))
+                window.start.assert_called_once_with(shift_action(datetime.now()), (0, "", ""))
                 window.key.setText("dummy-test-key")
                 with patch("main.confirm", return_value=True):
                     window.configure_boot()
                 self.assertTrue(window.store.get("boot_secret", ""))
                 window.auto_pending = True
                 window.startup()
-                window.start.assert_called_with("morning", (2, "dummy-test-key", "123"))
+                window.start.assert_called_with(shift_action(datetime.now()), (2, "dummy-test-key", "123"))
                 window.configure_boot()
                 self.assertEqual(window.store.get("boot_secret", ""), "")
             finally:
