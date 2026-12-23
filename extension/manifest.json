@@ -1,0 +1,17 @@
+{
+  "manifest_version": 3,
+  "name": "方果建批 · 连接审核页",
+  "version": "0.2.1",
+  "key": "MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEAxQtKlDcJqkGFoPzUXJsU2CIrkR1u+H+sMmY6fjWcJq61abPIhL8oehJvk4rOkPRbwoO/e75APILiP8HUWYfVoJM9/Eb68Qs5YXM75yt/SoIAA+BkPwz/zlK3AQ0xXmQc5n/yzEHEfsrItUdodXooFZymQIRQk3iRWst7yV4cK2miFNgJZ5nQA6d/ZmeHxdqqvn48tXdJRXQjCk6IIHgAufRuGfjNSO5Z61MN+HcvdARGwwHlVrddCvNEA1H9X6VClB6yDax3DeXbcsv+ex1f39rMmnLHpbog0r4Uus79PHFUxNpyNeUv/oTFpXP0HeSYL3vFFKPYixj1a7Y3H4k8XQIDAQAB",
+  "permissions": [
+    "activeTab",
+    "scripting",
+    "nativeMessaging"
+  ],
+  "action": {
+    "default_title": "连接此方果订单审核页"
+  },
+  "background": {
+    "service_worker": "background.js"
+  }
+}
