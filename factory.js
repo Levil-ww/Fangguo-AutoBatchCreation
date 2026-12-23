@@ -73,7 +73,7 @@ async function fangguoPage(cmd) {
     const names=()=>open().map(key).filter(k=>k&&k!=="全选");
     const before=names();
     if(!before.length)fail("候选项尚未加载");
-    if(values.some(name=>!before.includes(name)))await sleep(450);
+    if(values.length && !values.some(name=>before.includes(name)))await sleep(450);
     const options=names();
     if(!options.length)fail("候选项加载失败");
     const matched=values.filter(name=>options.includes(name));
@@ -150,10 +150,12 @@ async function fangguoPage(cmd) {
       }
       const missing=()=>Array.from({length:n},(_,i)=>i+1).filter(k=>!map.has(k));
       if(map.size<n){
-        for(const k of missing().slice(0,6)){
+        for(const k of missing()){
+          if(Date.now()>cmd.expires-1200)break;
           if(map.has(k))continue;
           root.scrollTop=Math.max(0,(k-.5)*root.scrollHeight/n-root.clientHeight/2);
           root.dispatchEvent(new Event("scroll"));
+          guard();
           await sleep(400);await collect();
         }
       }

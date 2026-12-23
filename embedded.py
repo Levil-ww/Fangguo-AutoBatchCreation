@@ -1,6 +1,6 @@
 import json, time, uuid
 from pathlib import Path
-from PySide6.QtCore import QTimer, QUrl, Slot
+from PySide6.QtCore import QTimer, QUrl, Slot, QRect
 from PySide6.QtWebEngineWidgets import QWebEngineView
 from PySide6.QtWebEngineCore import QWebEngineProfile, QWebEnginePage
 
@@ -34,11 +34,25 @@ class Browser(QWebEngineView):
     def finished(self, ok):
         self.loaded = ok
 
+    def refresh_frame(self):
+        # Qt pauses animation frames on hidden tabs. The virtual table needs
+        # a paint after scrolling even while the results tab is in front.
+        if not self.isVisible() or self.window().isMinimized():
+            self.page().setVisible(True)
+            self.grab(QRect(0, 0, 1, 1))
+
     @Slot(object)
     def request(self, packet):
         cmd, answer = packet
 
+        rendering = cmd["op"] != "status"
+
+        def restore():
+            if rendering and not self.closed and not self.isVisible():
+                self.page().setVisible(False)
+
         def error(msg):
+            restore()
             answer.put({"error": msg})
 
         if self.closed:
@@ -60,6 +74,8 @@ class Browser(QWebEngineView):
                 return error("审核页已切换，请重新确认")
             if time.time() * 1000 > cmd["expires"]:
                 return error("内置网页响应超时")
+            if rendering:
+                self.refresh_frame()
             self.page().runJavaScript(f"globalThis.{key} || ''", 1, receive)
 
         def receive(value):
@@ -68,6 +84,7 @@ class Browser(QWebEngineView):
             if not value:
                 QTimer.singleShot(100, poll)
                 return
+            restore()
             self.page().runJavaScript(f"delete globalThis.{key}", 1)
             try:
                 answer.put(json.loads(value))
