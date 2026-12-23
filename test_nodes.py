@@ -46,7 +46,8 @@ class Nodes(TestCase):
         rules = node_schedule([["13:01","pu防水","单件"]])["13:01"]
         for _ in range(2):
             worker.execute("node",rules,2,"",60)
-        worker.erp.prepare.assert_not_called()
+        worker.erp.prepare.assert_called_once()
+        worker.erp.release.assert_called_once()
         worker.erp.submit.assert_not_called()
         self.assertEqual(worker.store.db.execute("select status from history").fetchall(),[("模拟",)])
         self.assertFalse(worker.store.blocked())

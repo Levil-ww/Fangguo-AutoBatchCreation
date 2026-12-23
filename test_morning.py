@@ -73,7 +73,7 @@ class Startup(TestCase):
                 self.assertTrue(window.store.get("boot_secret", ""))
                 window.auto_pending = True
                 window.startup()
-                window.start.assert_called_with(shift_action(datetime.now()), (2, "dummy-test-key", "123"))
+                window.start.assert_called_with(shift_action(datetime.now()), (0, "", ""))
                 window.configure_boot()
                 self.assertEqual(window.store.get("boot_secret", ""), "")
             finally:

@@ -74,3 +74,11 @@ class VirtualRows(TestCase):
             args["codes"][1] = "10"
             self.assertIn("不一致", page.evaluate(verify, args)["error"])
             browser.close()
+
+    def test_background_embedded_table(self):
+        import subprocess
+        import sys
+        for size in (22, 30, 37):
+            with self.subTest(size=size):
+                subprocess.run([sys.executable, str(Path(__file__).with_name("qt_scroll_check.py")),
+                                str(size)], check=True, timeout=30, capture_output=True)
