@@ -1,0 +1,151 @@
+import time, queue
+from dataclasses import asdict
+from datetime import datetime
+from order_rows import parse, incomplete
+import api
+
+
+class ConnectionLost(RuntimeError):
+    pass
+
+
+class ConnectedERP:
+    def __init__(self, check, display, dispatch, closing):
+        self.check = check
+        self.display = display
+        self.dispatch = dispatch
+        self.closing = closing
+        self.stage = "内置方果"
+        self.report = lambda _: None
+        self.state = "待登录"
+        self.scope = None
+        self.period = None
+        self.factory_changed = lambda _: None
+        self.remember = lambda *_: None
+        self.prepared = None
+
+    def close(self):
+        self.prepared = None
+
+    def call(self, op, **kwargs):
+        reply = queue.Queue()
+        timeout = 7 if op == "status" else 90
+        end = time.time() + timeout
+        self.dispatch(
+            (dict(op=op, scope=self.scope, expires=int(end * 1000), **kwargs), reply)
+        )
+        while not self.closing.is_set():
+            try:
+                answer = reply.get(timeout=0.1)
+                break
+            except queue.Empty:
+                if time.time() > end + 1:
+                    raise ConnectionLost("内置页面未响应，请重新进入订单审核")
+        else:
+            raise ConnectionLost("窗口已关闭")
+        if "error" in answer:
+            error = answer["error"]
+            if op == "status" or any(
+                x in error
+                for x in ("日期已变化", "登录", "原页面", "审核页", "工厂编号")
+            ):
+                self.state = "待登录" if "登录" in error else "网页待确认"
+                self.display(error)
+                raise ConnectionLost(error)
+            raise ValueError(error)
+        return answer
+
+    def inspect(self):
+        reply = self.call("status")
+        scope = {k: reply[k] for k in ("factory", "dates")}
+        if hasattr(self, "factory_changed"):
+            self.factory_changed(scope["factory"])
+        start, end = [datetime.strptime(d, "%Y-%m-%d %H:%M:%S") for d in scope["dates"]]
+        if start > end:
+            raise ConnectionLost("日期范围有误")
+        self.display(f"工厂 {scope['factory']}    ·    推单日期   {start}  至  {end}")
+        self.state = "已连接 · 已登录"
+        return scope, (start, end)
+
+    def status(self):
+        try:
+            self.inspect()
+        except ConnectionLost:
+            return self.state
+        return self.state
+
+    def login(self):
+        self.scope, self.period = self.inspect()
+
+    def ensure_scope(self):
+        if self.inspect()[0] != self.scope:
+            raise ConnectionLost("工厂或推单日期已变化，请重新开始")
+
+    def diagnosis(self, ex):
+        return f"{self.stage} · {str(ex)[:200]}"
+
+    def query(self, r, api_rows=None):
+        self.stage = "内置方果 · 查询" + r.reason
+        self.check()
+        self.ensure_scope()
+        self.report("沿用当前页面和推单日期，更新筛选条件")
+        reply = self.call("query", rule=asdict(r))
+        self.check()
+        self.ensure_scope()
+        if reply.get("catalog"):
+            self.remember(r.reason, r.materials, reply["catalog"])
+        data = reply["rows"]
+        self.empty_reason = reply.get("note", "")
+        self.counts = (len({d["订单号"] for d in data}), len({d["条码"] for d in data}))
+        self.report(
+            f"命中 {self.counts[0]} 单 / {self.counts[1]} 码 " + self.empty_reason
+        )
+        items = parse(data, r.reason, api_rows)
+        if r.reason == "成品" and api_rows is None and any(
+            not x.ok and "整单未齐" not in x.exclusion for x in items
+        ):
+            self.report("成品状态异常，重新查询一次核对")
+            self.check()
+            self.ensure_scope()
+            retry = self.call("query", rule=asdict(r))
+            self.check()
+            self.ensure_scope()
+            data = retry["rows"]
+            self.empty_reason = retry.get("note", "")
+            items = parse(data, r.reason)
+            self.counts = (len({x.order for x in items}), len(items))
+            self.report(f"复查命中 {self.counts[0]} 单 / {self.counts[1]} 码")
+        self.partial = incomplete(data)
+        if self.partial:
+            self.report(f"已按条码计张，{self.partial} 单未齐，整单暂缓")
+        if any(
+            not r.matches(x) or not self.period[0] <= x.pushed <= self.period[1]
+            for x in items
+        ):
+            raise ValueError("订单未通过规则或日期复核")
+        return items
+
+    def prepare(self, r, b, api_rows):
+        self.prepared = None
+        fresh = self.query(r, api_rows)
+        codes = [x.code for x in b]
+        if not b or set(x for x in fresh if x.code in codes) != set(b):
+            raise ValueError("订单已变化")
+        self.check()
+        self.stage = "核对勾选与排版"
+        args = dict(codes=codes, layout=r.layout)
+        if not self.call("prepare", **args).get("ready"):
+            raise ValueError("未完成勾选")
+        self.prepared = args
+
+    def submit(self, b, key):
+        self.check()
+        self.stage = "提交并核验批次"
+        args = self.prepared
+        self.prepared = None
+        if not args or args["codes"] != [x.code for x in b]:
+            raise ValueError("计划不一致")
+        if not self.call("submit", **args).get("clicked"):
+            raise ValueError("提交状态未知")
+        time.sleep(2)
+        return api.verify(b, api.fetch(key, datetime.now(), self.check, True))
