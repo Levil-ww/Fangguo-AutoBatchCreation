@@ -1,0 +1,15 @@
+.venv/
+.idea/
+__pycache__/
+*.py[cod]
+*.log
+*.lnk
+.env
+.env.*
+*.db
+*.db-*
+/work/
+/build/
+/dist/
+/dist-*/
+/bridge/FangguoEdgeHost/
