@@ -68,6 +68,8 @@ class Browser(QWebEngineView):
             return error("审核页面加载中")
         key = "fg" + uuid.uuid4().hex
         seq = self.seq
+        if rendering:
+            self.refresh_frame()
 
         def poll():
             if self.closed or seq != self.seq:

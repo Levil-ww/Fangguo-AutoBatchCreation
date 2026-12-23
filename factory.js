@@ -73,7 +73,7 @@ async function fangguoPage(cmd) {
     const names=()=>open().map(key).filter(k=>k&&k!=="全选");
     const before=names();
     if(!before.length)fail("候选项尚未加载");
-    if(values.length && !values.some(name=>before.includes(name)))await sleep(450);
+    if(values.some(name=>!before.includes(name)))await sleep(450);
     const options=names();
     if(!options.length)fail("候选项加载失败");
     const matched=values.filter(name=>options.includes(name));
