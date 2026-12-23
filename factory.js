@@ -1,0 +1,264 @@
+// Isolated Qt WebEngine application world.
+async function fangguoPage(cmd) {
+  const sleep=ms=>new Promise(resolve=>setTimeout(resolve,ms));
+  const all=(q,root=document)=>Array.from(root.querySelectorAll(q)).filter(e=>e.getClientRects().length&&getComputedStyle(e).visibility!=="hidden");
+  const text=e=>(e?.innerText||"").trim();
+  const fail=m=>{throw new Error(m)};
+  const one=(els,msg)=>els.length===1?els[0]:fail(msg);
+  const wait=async(fn,msg,limit=6500)=>{
+    const end=Date.now()+limit;
+    do{const value=fn();if(value)return value;await sleep(100)}while(Date.now()<end);
+    fail(msg);
+  };
+  function info(){
+    if(location.origin!=="https://fangguo.com"||location.pathname!=="/factory/usual/orderReview")fail("请返回方果订单审核页");
+    const t=document.body.innerText;
+    if(!t.includes("批次管理")||!t.includes("订单审核")||/密码登录|扫码登录|登录已失效/.test(t))fail("请在 Edge 登录工厂端");
+    const factory=t.slice(0,300).match(/[（(]\s*(\d+)\s*[）)]/)?.[1];
+    if(!factory)fail("无法确认工厂编号，请展开左侧菜单");
+    const editor=one(all(".el-date-editor").filter(e=>e.parentElement.innerText.includes("推单日期")),"请展开筛选区并选择推单日期");
+    const dates=all("input",editor).map(e=>e.value.trim());
+    if(dates.length!==2||dates.some(s=>!/^20\d\d-\d\d-\d\d \d\d:\d\d:\d\d$/.test(s))||dates[0]>dates[1])fail("请先设置有效的推单日期范围");
+    return {factory,dates};
+  }
+  function guard(){
+    const current=info(); if(current.factory!==cmd.scope.factory || current.dates.some((d,i)=>d!==cmd.scope.dates[i]))fail("工厂或推单日期已变化，本轮已停止");
+    if(Date.now()>cmd.expires)fail("指令已过期");
+  }
+  const click=e=>{guard();if(!e||e.disabled)fail("控件不可用");e.click()};
+  const selected=()=>Number(document.body.innerText.match(/已选\s*(\d+)\s*条/)?.[1]??-1);
+  const total=()=>Number(document.body.innerText.match(/全部结果\s*[(（]\s*(\d+)\s*条/)?.[1]??-1);
+  const busy=()=>all(".el-loading-mask,.el-button.is-loading").length;
+  async function search(){
+    const button=one(all("button").filter(b=>text(b)==="搜索"),"无法定位搜索按钮");
+    let responded=false;
+    const observer=new PerformanceObserver(list=>{if(list.getEntries().some(x=>["fetch","xmlhttprequest"].includes(x.initiatorType)))responded=true});
+    observer.observe({entryTypes:["resource"]});
+    try{
+      click(button);
+      await wait(()=>busy()||responded,"搜索未响应");
+    }finally{observer.disconnect()}
+    await sleep(850);
+    await wait(()=>!busy()&&total()>=0,"搜索结果未加载",12000);
+    guard();
+  }
+  const material=()=>one(all(".el-cascader").filter(e=>e.querySelector('input[placeholder="材质/工艺"]')||e.dataset.fgMaterial),"找不到材质筛选框");
+  function color(){
+    const adjacent=material().parentElement.nextElementSibling;
+    const candidates=all(".el-select").filter(e=>e.dataset.fgColor||text(e)==="颜色"||e.querySelector('input[placeholder="颜色"]')||all(".el-select__placeholder",e).some(x=>text(x)==="颜色"));
+    if(candidates.length===1)return candidates[0];
+    if(adjacent?.matches(".el-select.multiple") && all(".el-tag",adjacent).length && all(".el-tag",adjacent).every(t=>["标准","定制"].includes(text(t))))return adjacent;
+    fail("颜色筛选框未确认，请手动清空颜色并展开筛选区");
+  }
+  async function clear(box){
+    for(let i=0;i<60;i++){
+      const tags=all(".el-tag",box);
+      if(!tags.length)return;
+      const close=all(".el-tag__close",box)[0];
+      if(!close)fail("无法清空旧筛选，请先手动清空材质和颜色");
+      click(close);await sleep(130);
+    }
+    fail("筛选项过多");
+  }
+  async function choose(box,values,isMat){
+    const open=()=>all(isMat?".el-cascader-menu:first-child .el-cascader-node":".el-select-dropdown__item");
+    const toggle=()=>click(box.querySelector(isMat?".el-cascader__search-input":".el-select__wrapper")||box);
+    if(!open().length)toggle();
+    const ready=()=>open().length;
+    await sleep(500);
+    if(!ready())toggle();
+    await wait(ready,(isMat?"材质":"颜色")+"列表未展开，请检查页面遮挡");
+    await sleep(350);
+    const key=e=>text(e).replace(/\s*[(（]\d+[）)]\s*$/,"").replace(/\n\s*\d+$/,"").trim();
+    const names=()=>open().map(key).filter(k=>k&&k!=="全选");
+    const before=names();
+    if(!before.length)fail("候选项尚未加载");
+    if(values.some(name=>!before.includes(name)))await sleep(450);
+    const options=names();
+    if(!options.length)fail("候选项加载失败");
+    const matched=values.filter(name=>options.includes(name));
+    for(const name of matched){
+      if(!open().length)toggle();
+      const opt=await wait(()=>open().find(e=>key(e)===name),"找不到筛选项「"+name+"」");
+      click(isMat?opt.querySelector(".el-checkbox")||opt:opt);
+      await sleep(220);
+    }
+    const input=box.querySelector("input");
+    input?.dispatchEvent(new KeyboardEvent("keydown",{key:"Escape",code:"Escape",bubbles:true}));
+    input?.blur();
+    document.body.dispatchEvent(new MouseEvent("mousedown",{bubbles:true}));
+    document.body.dispatchEvent(new MouseEvent("mouseup",{bubbles:true}));
+    await sleep(320);
+    if(open().length){
+      document.body.dispatchEvent(new MouseEvent("mousedown",{bubbles:true}));
+      document.body.dispatchEvent(new MouseEvent("mouseup",{bubbles:true}));
+      await sleep(400);
+    }
+    return {matched,options};
+  }
+  const list=()=>one(all(".order-review-table-wrap .vue-recycle-scroller"),"订单列表未就绪");
+  const heads=e=>all(".virtual-table-row-th .virtual-table-row-td",e).map(text);
+  const columns=["序号","推送时间","订单号","条码","材质","颜色","型号","单多","总件数","审核状态","挂起状态","商品类型","生产数量","实际生产张数","承诺发货时间","最晚发货时间","发货截止时间","发货状态"];
+  function visibleRows(){
+    const root=list(),h=heads(root);
+    for(const k of ["序号","推送时间","订单号","条码","材质","颜色","审核状态","挂起状态"])if(!h.includes(k))fail("缺少列："+k);
+    return all(".virtual-table-row-tr",root).filter(r=>r.getBoundingClientRect().bottom>0).map(el=>{
+      const d={};
+      h.forEach((k,i)=>{if(columns.includes(k))d[k]=text(el.children[i]).replace(/\s/g,"")});
+      return {el,d};
+    });
+  }
+  async function read(){
+    try{return await snapshot()}catch(e){
+      if(!/查询结果已变化|订单列表发生变化|订单字段不完整/.test(e.message))throw e;
+      await sleep(800);
+      return await snapshot();
+    }
+  }
+  async function snapshot(visit){
+    guard();
+    const n=total();
+    if(n===0)return [];
+    if(n<0)fail("结果总数不可读");
+    const root=list(),map=new Map();
+    root.scrollTop=0;
+    try{
+      const collect=async()=>{
+        if(total()!==n)fail("查询结果已变化");
+        for(const {d,el} of visibleRows()){
+          const k=Number(d.序号);
+          if(!Number.isInteger(k)||k<1||k>n)continue;
+          if(!d.条码||!d.订单号)continue;
+          if(cmd.rule?.materials&&!d.材质 || cmd.rule?.colors&&!d.颜色)continue;
+          if(map.has(k)&&JSON.stringify(map.get(k))!==JSON.stringify(d))fail("订单列表发生变化");
+          if(visit)await visit(d,el);
+          map.set(k,d);
+        }
+      };
+      for(let pass=0;pass<2&&map.size<n;pass++){
+        const direction=pass===0?1:-1;
+        root.scrollTop=pass===0?0:root.scrollHeight;
+        for(let i=0;i<180;i++){
+          guard();
+          await sleep(i===0?350:125);
+          await collect();
+          if(map.size===n)break;
+          const y=root.scrollTop;
+          root.scrollTop+=direction*Math.max(40,root.clientHeight*(pass===0 ? .52 : .31));
+          if(root.scrollTop===y){await sleep(350);await collect();break}
+        }
+      }
+      const missing=()=>Array.from({length:n},(_,i)=>i+1).filter(k=>!map.has(k));
+      if(map.size<n){
+        for(const k of missing().slice(0,6)){
+          if(map.has(k))continue;
+          root.scrollTop=Math.max(0,(k-.5)*root.scrollHeight/n-root.clientHeight/2);
+          root.dispatchEvent(new Event("scroll"));
+          await sleep(400);await collect();
+        }
+      }
+      if(map.size!==n)fail("共 "+n+" 条，缺少序号 "+missing().slice(0,8).join("、")+"，已补读仍不完整，未参与建批");
+      if(new Set([...map.values()].map(d=>d.条码)).size!==n)fail("订单列表发生变化，条码重复");
+    }finally{root.scrollTop=0}
+    guard();
+    return Array.from(map.values()).sort((a,b)=>Number(a.序号)-Number(b.序号));
+  }
+  async function query(){
+    if(selected()!==0)fail("请先取消页面上的订单勾选");
+    const mat=material(),col=color();
+    mat.dataset.fgMaterial="1";col.dataset.fgColor="1";
+    await clear(col);await clear(mat);
+    const pending=all("button,label,.el-radio-button__inner,.el-radio__label,span").find(e=>text(e)==="未审核"&&!e.closest(".virtual-table-row-tr"));
+    if(!pending)fail("请先切换至未审核");
+    click(pending);
+    await sleep(300);
+    const found=new Set();
+    for(const el of all("label")){
+      const name=text(el).match(/^(正常单|单件|多件|成品|退货|补差价|作废\/锁单)\s*[(（]/)?.[1];
+      if(!name)continue;
+      found.add(name);
+      const finishedOnly=cmd.rule.reason==="成品" && (cmd.rule.morning || cmd.rule.node);
+      const wanted=(!finishedOnly && name==="正常单")||name===cmd.rule.reason;
+      if(el.querySelector("input")?.checked!==wanted){click(el);await sleep(130)}
+      if(el.querySelector("input")?.checked!==wanted)fail("挂起原因未生效");
+    }
+    if(!found.has("正常单")||!found.has(cmd.rule.reason))fail("挂起原因不可用");
+    await search();
+    if(cmd.op==="options"){
+      const result={materials:[],colors:[]};
+      if(total()===0){
+        await sleep(500);
+        if(total()===0)return result;
+      }
+      const picked=await choose(mat,cmd.rule.materials.split(",").filter(Boolean),true);
+      result.materials=[...new Set(picked.options)];
+      if(picked.matched.length){
+        await search();
+        if(total()>0)result.colors=[...new Set((await choose(col,[],false)).options)];
+      }
+      guard();
+      return result;
+    }
+    const catalog={materials:[],colors:[]};
+    for(const [field,box,values] of [["材质",mat,cmd.rule.materials],["颜色",col,cmd.rule.colors]]){
+      if(!values && (cmd.rule.node || (cmd.rule.morning && cmd.rule.reason==="成品")))continue;
+      if(total()===0){
+        await sleep(400);
+        if(total()===0)return {rows:[],note:"搜索结果为零"};
+      }
+      const {matched,options}=await choose(box,values.split(","),field==="材质");
+      catalog[field==="材质"?"materials":"colors"]=options;
+      if(!matched.length){
+        const rows=await read();
+        if(rows.some(r=>values.split(",").includes(r[field])))fail(field+"选项与订单明细不一致，请重新查询");
+        return {catalog,rows:[],note:field+"无匹配项，可选："+options.join("、")};
+      }
+      await search();
+    }
+    return {catalog,rows:await read()};
+  }
+  async function verifySelection(pick=false){
+    guard();
+    const expected=new Set(cmd.codes), checked=new Set();
+    if(!expected.size||expected.size!==cmd.codes.length)fail("计划条码异常");
+    await snapshot(async(d,el)=>{
+      const box=el.querySelector('input[type=checkbox]');
+      if(!box)fail("无法核对勾选状态");
+      if(pick && expected.has(d.条码) && !checked.has(d.条码)){
+        if(box.checked)fail("已有勾选，请核实");
+        click(el.querySelector("label.el-checkbox"));
+        await sleep(55);
+      }
+      if(box.checked!==expected.has(d.条码))fail("已选条码不一致");
+      if(box.checked)checked.add(d.条码);
+    });
+    guard();
+    if(selected()!==expected.size||checked.size!==expected.size)fail("已选条码不一致");
+    const layout=one(all("label").filter(e=>/^排版方案/.test(text(e))),"排版方案不明确");
+    if(!layout.querySelector("input")?.checked||!text(layout.parentElement).includes(cmd.layout))fail("排版方案不一致");
+  }
+  try{
+    if(cmd.op==="status")return info();
+    guard();
+    if(cmd.op==="query"||cmd.op==="options")return await query();
+    if(cmd.op==="prepare"){
+      if(selected()!==0)fail("已有勾选，请核实");
+      const label=one(all("label").filter(e=>/^排版方案/.test(text(e))),"无法确认排版方案");
+      if(!label.querySelector("input")?.checked)click(label);
+      if(!text(label.parentElement).includes(cmd.layout)){
+        const trigger=label.parentElement.querySelector(".el-dropdown,.el-tooltip__trigger");
+        click(trigger);
+        click(await wait(()=>all(".el-dropdown-menu__item,li,span").find(e=>text(e)===cmd.layout),"无法选择排版方案"));
+        await sleep(250);
+      }
+      await verifySelection(true);return {ready:true};
+    }
+    if(cmd.op==="submit"){
+      await verifySelection();
+      click(one(all("button").filter(b=>text(b)==="审核并生成批次"),"审核按钮不唯一"));
+      return {clicked:true};
+    }
+    fail("未知操作");
+  }catch(e){return {error:e.message}}
+}
+

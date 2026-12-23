@@ -1,0 +1,841 @@
+import sys, os, re
+from pathlib import Path
+from PySide6.QtWidgets import *
+from PySide6.QtCore import Qt, QTimer, QTime, QLockFile
+from engine import *
+from worker import Worker
+from rule_picker import ChoiceButton, RuleSync
+from PySide6.QtCore import QUrl
+from embedded import Browser, URL
+from PySide6.QtGui import QColor
+
+
+def button(title, fn, primary=False):
+    b = QPushButton(title)
+    if primary:
+        b.setObjectName("primary")
+    b.clicked.connect(lambda: fn())
+    return b
+
+
+def combo(values):
+    c = QComboBox()
+    c.addItems(values)
+    return c
+
+
+def spin(v, hi=99999):
+    s = QSpinBox()
+    s.setRange(1, hi)
+    s.setValue(v)
+    return s
+
+
+def row(layout, *controls):
+    line = QHBoxLayout()
+    for c in controls:
+        if isinstance(c, str):
+            c = QLabel(c)
+        if c is None:
+            line.addStretch()
+        else:
+            line.addWidget(c)
+    layout.addLayout(line)
+
+
+def table(headers):
+    t = QTableWidget(0, len(headers))
+    t.setHorizontalHeaderLabels(headers)
+    t.setSelectionBehavior(QAbstractItemView.SelectRows)
+    t.setSelectionMode(QAbstractItemView.SingleSelection)
+    t.setEditTriggers(QAbstractItemView.NoEditTriggers)
+    t.horizontalHeader().setSectionResizeMode(QHeaderView.Stretch)
+    t.verticalHeader().setDefaultSectionSize(40)
+    t.setShowGrid(False)
+    t.setAlternatingRowColors(True)
+    return t
+
+
+def fill(t, data):
+    t.setRowCount(len(data))
+    for i, values in enumerate(data):
+        for j, v in enumerate(values):
+            cell = QTableWidgetItem(str(v))
+            cell.setToolTip(str(v))
+            t.setItem(i, j, cell)
+
+
+def clean(s):
+    return ",".join(
+        dict.fromkeys(filter(None, [v.strip() for v in re.split("[,，、]", s)]))
+    )
+
+
+def confirm(parent, title, desc):
+    m = QMessageBox(parent)
+    m.setWindowTitle(title)
+    m.setTextFormat(Qt.PlainText)
+    m.setText(desc.split("\n")[0])
+    if "\n" in desc:
+        m.setDetailedText(desc)
+    m.setStandardButtons(QMessageBox.Yes | QMessageBox.No)
+    m.setDefaultButton(QMessageBox.No)
+    return m.exec() == QMessageBox.Yes
+
+
+class Window(QWidget):
+    def __init__(self, root):
+        super().__init__()
+        self.setWindowTitle("方果自动建批  ·  工厂端    0.4.2  内置版")
+        self.resize(1170, 825)
+        self.store = Store(root / "jobs.db")
+        self.rules = [Rule(**d) for d in self.store.get("rules", [asdict(Rule())])]
+        self.node_day = None
+        self.ran_nodes = set()
+        self.nodes = {}
+        self.auto_pending = False
+        self.busy = False
+        self.schedule = None
+        self.worker = Worker(root)
+        self.worker.message.connect(self.log)
+        self.worker.done.connect(self.done)
+        self.worker.ask.connect(self.ask)
+        self.webstate = QLabel("网页 · 未检测")
+        self.apistate = QLabel("API · 未测试")
+        self.worker.session.connect(self.set_session)
+        self.worker.api_state.connect(lambda s: self.apistate.setText("API · " + s))
+        self.root = root
+        self.browser = None
+        box = QVBoxLayout(self)
+        box.setContentsMargins(26, 22, 26, 24)
+        box.setSpacing(16)
+        title = QLabel("方果   /   自动建批")
+        title.setObjectName("title")
+        self.state = QLabel("就绪")
+        row(
+            box,
+            title,
+            None,
+            self.webstate,
+            self.apistate,
+            self.state,
+            button("打开方果", self.open_factory),
+        )
+        self.tabs = tabs = QTabWidget()
+        box.addWidget(tabs)
+
+        def page(name):
+            w = QWidget()
+            tabs.addTab(w, name)
+            l = QVBoxLayout(w)
+            l.setContentsMargins(16, 16, 16, 16)
+            l.setSpacing(14)
+            return l
+
+        home = page("运行控制")
+        self.scope_label = QLabel("请在软件内登录方果并选择推单日期")
+        self.scope_label.setStyleSheet("color:#124e8d;font-weight:bold")
+        self.worker.display.connect(self.scope_label.setText)
+        row(home, self.scope_label, None, button("查看审核页", self.open_factory))
+        self.mode = combo(["模拟运行", "半自动 · 逐批确认", "全自动 · 直接提交"])
+        self.trigger = combo(["手动执行", "间隔循环", "每日定时"])
+        self.interval = spin(self.store.get("interval", 5), 1440)
+        self.times = QLineEdit(self.store.get("times", "09:00,12:00,17:00"))
+        self.urgent = spin(self.store.get("urgent", 60), 1440)
+        row(
+            home,
+            "运行方式",
+            self.mode,
+            "触发方式",
+            self.trigger,
+            "急单阈值（分钟）",
+            self.urgent,
+            None,
+        )
+        row(home, "循环间隔（分钟）", self.interval, "每日时间", self.times)
+        self.key = QLineEdit()
+        self.key.textChanged.connect(lambda: self.apistate.setText("API · 未测试"))
+        self.key.setEchoMode(QLineEdit.Password)
+        self.key.setPlaceholderText("工厂 API Key  ·  仅开启启动提交时加密保存")
+        self.boot = button("", self.configure_boot)
+        self.boot_label()
+        row(home, "早班", button("执行早班流程", self.morning), self.boot,
+            button("后续节点（模拟）", self.edit_nodes), "标准单件各两批起，再合建成品", None)
+        row(home, "官方接口", self.key, button("只读测试", lambda: self.start("test")))
+        row(
+            home,
+            button("执行自定义规则", self.begin, True),
+            button("暂停 / 继续", self.pause),
+            button("停止调度与任务", self.stop),
+            None,
+            button("使用示例数据预览", lambda: self.start("demo")),
+        )
+        self.stats = QLabel()
+        self.caption = QLabel("本轮查询结果")
+        self.caption.setStyleSheet("font-size:16px;font-weight:bold")
+        row(home, self.caption, None, self.stats, button("复制表格", self.copy_results))
+        self.results = table(["规则", "订单数", "张数（条码）", "结果"])
+        self.results.verticalHeader().hide()
+        self.results.horizontalHeader().setSectionResizeMode(0, QHeaderView.Stretch)
+        for col, width in [(1, 135), (2, 135), (3, 230)]:
+            self.results.horizontalHeader().setSectionResizeMode(col, QHeaderView.Fixed)
+            self.results.setColumnWidth(col, width)
+        self.results.setMinimumHeight(206)
+        home.addWidget(self.results, 1)
+        self.summary = QLabel(
+            "每个不同条码计 1 张。沿用内置页日期，模拟运行不提交审核。"
+        )
+        self.summary.setWordWrap(True)
+        home.addWidget(self.summary)
+        self.note = QLabel("点击结果行查看详情。未获取表示查询未完成。")
+        self.note.setWordWrap(True)
+        home.addWidget(self.note)
+        self.console = QPlainTextEdit()
+        self.console.setReadOnly(True)
+        self.worker.result.connect(self.set_result)
+        self.worker.summary.connect(self.summary.setText)
+        self.action = None
+        self.reset_results("待执行")
+        self.factory = page("方果 ERP")
+        self.factory_tab = tabs.count() - 1
+        row(
+            self.factory,
+            "在此登录并选择推单日期，切回运行控制后保留当前页面。",
+            None,
+            button("返回订单审核", self.return_review),
+            button("运行控制", lambda: tabs.setCurrentIndex(0), True),
+        )
+        self.worker.web_request.connect(self.request_web)
+        tabs.currentChanged.connect(self.on_tab)
+        self.worker.start()
+        rl = page("建批规则")
+        row(
+            rl,
+            *[
+                button(x, lambda a=x: self.edit(a), x == "新增")
+                for x in ["新增", "修改", "复制", "启停", "上移", "下移", "删除"]
+            ],
+            None,
+        )
+        self.rt = table(
+            [
+                "状态",
+                "挂起原因",
+                "材质",
+                "颜色",
+                "排版",
+                "目标张数",
+                "最低张数",
+                "尾单截止",
+                "越界处理",
+            ]
+        )
+        self.rt.cellDoubleClicked.connect(lambda *_: self.edit("修改"))
+        rl.addWidget(self.rt)
+        rl.addWidget(
+            QLabel(
+                "同一规则内可混合材质与颜色。整单只匹配首条可用规则，急单优先。截止时间在每次运行时判断。"
+            )
+        )
+        hl = page("建批记录")
+        row(
+            hl,
+            button("刷新", self.history),
+            button("查看明细", self.detail),
+            None,
+            button("核实已创建", lambda: self.resolve(True)),
+            button("确认未创建并解除锁定", lambda: self.resolve(False)),
+        )
+        self.ht = table(["编号", "时间", "状态", "批次号", "挂起原因", "张数", "方案"])
+        self.ht.cellDoubleClicked.connect(lambda *_: self.detail())
+        hl.addWidget(self.ht)
+        logs = page("详细日志")
+        row(
+            logs,
+            "运行过程与异常详情",
+            None,
+            button(
+                "复制日志",
+                lambda: QApplication.clipboard().setText(self.console.toPlainText()),
+            ),
+        )
+        logs.addWidget(self.console)
+        self.results.cellClicked.connect(
+            lambda i, j: self.note.setText(self.results.item(i, 3).toolTip())
+        )
+        self.refresh()
+        self.history()
+        if self.store.pending():
+            self.log("有待核实批次，请先到记录页处理。")
+        self.log(
+            "软件内登录后自动识别工厂与日期。只读测试仅检查 API。模拟运行可不填 Key，不会提交审核。"
+        )
+        self.timer = QTimer(self)
+        self.timer.timeout.connect(self.tick)
+        self.timer.start(1000)
+
+    def boot_label(self):
+        factory = self.store.get("boot_factory", "")
+        self.boot.setText(f"关闭启动提交（工厂 {factory}）" if factory else "开启启动自动提交")
+
+    def configure_boot(self):
+        if self.busy or self.schedule:
+            return self.log("请先停止任务")
+        if self.store.get("boot_factory", ""):
+            self.store.put("boot_factory", "")
+            self.store.put("boot_secret", "")
+        else:
+            factory = self.worker.factory_id
+            key = self.key.text().strip()
+            if not key or not factory or "已登录" not in self.webstate.text():
+                return QMessageBox.warning(self, "启动提交", "请先登录工厂并填写官方 API Key")
+            if not confirm(self, "开启启动自动提交",
+                           f"工厂 {factory}，将用 Windows 当前用户加密保存 Key。下次起每次打开程序，登录后按网页推单日期自动审核早班订单并真实建批。"):
+                return
+            import win32crypt
+            secret = win32crypt.CryptProtectData(key.encode(), "FangguoBatch", None, None, None, 1)
+            self.store.put("boot_secret", secret.hex())
+            self.store.put("boot_factory", factory)
+        self.boot_label()
+
+    def morning(self):
+        if self.busy or self.schedule:
+            return
+        if self.mode.currentIndex() and not confirm(self, "早班真实提交",
+                self.scope_label.text() + "\n将审核标准单件和全部材质、颜色的成品，成品不分单多。"):
+            return
+        self.start("morning")
+
+    def startup(self):
+        if not self.auto_pending or self.busy or self.schedule or "已登录" not in self.webstate.text():
+            return
+        self.auto_pending = False
+        factory = self.store.get("boot_factory", "")
+        self.tabs.setCurrentIndex(0)
+        key = ""
+        if factory:
+            try:
+                import win32crypt
+                key = win32crypt.CryptUnprotectData(bytes.fromhex(self.store.get("boot_secret", "")),
+                                                    None, None, None, 1)[1].decode()
+            except Exception:
+                self.state.setText("启动密钥不可用，请关闭并重新开启启动提交")
+                return
+        self.start("morning", (2 if factory else 0, key, factory))
+
+    def reset_results(self, label, rules=None):
+        self.caption.setText(label)
+        self.names = [
+            r.label
+            for r in (self.rules if rules is None else rules)
+            if r.enabled
+        ]
+        self.results.setRowCount(len(self.names))
+        for i in range(len(self.names)):
+            self.set_result(i, None, "待查询", "")
+        self.note.setText("点击结果行查看详情。未获取表示查询未完成。")
+
+    def set_result(self, i, counts, status, detail):
+        values = [
+            self.names[i],
+            *(counts if counts is not None else ("未获取", "未获取")),
+            status,
+        ]
+        color = (
+            "#087651"
+            if status == "通过"
+            else (
+                "#ad430b"
+                if status.endswith("超时")
+                or "暂缓" in status
+                or "核实" in status
+                or "异常" in status
+                else "#245bad" if status == "查询中" else "#495d76"
+            )
+        )
+        for j, v in enumerate(values):
+            item = QTableWidgetItem(str(v))
+            if j in (1, 2):
+                item.setTextAlignment(Qt.AlignCenter)
+            if j == 3:
+                item.setForeground(QColor(color))
+                font = item.font()
+                font.setBold(True)
+                item.setFont(font)
+            item.setToolTip((detail or status) if j == 3 else str(v))
+            self.results.setItem(i, j, item)
+
+    def copy_results(self):
+        lines = [["规则", "订单数", "张数（条码）", "结果"]]
+        for i in range(self.results.rowCount()):
+            lines.append([self.results.item(i, j).text() for j in range(4)])
+        QApplication.clipboard().setText(
+            "\n".join("\t".join(" ".join(c.split()) for c in line) for line in lines)
+        )
+        self.note.setText(f"已复制 {len(lines)-1} 条规则及表头，可直接粘贴到 Excel。")
+
+    def on_tab(self, i):
+        if i == self.factory_tab and self.browser is None:
+            self.browser = Browser(self.root, self)
+            self.factory.addWidget(self.browser, 1)
+            self.browser.setUrl(QUrl(URL))
+
+    def open_factory(self):
+        self.tabs.setCurrentIndex(self.factory_tab)
+
+    def return_review(self):
+        if self.busy:
+            return
+        if self.browser and self.browser.url().path() != QUrl(URL).path():
+            self.browser.setUrl(QUrl(URL))
+        elif self.browser and not self.browser.loaded:
+            self.browser.reload()
+
+    def request_web(self, packet):
+        if self.browser is None:
+            packet[1].put({"error": "请在「方果 ERP」内登录并选择推单日期"})
+        else:
+            self.browser.request(packet)
+
+    def set_session(self, s):
+        self.webstate.setText("网页 · " + s)
+        if self.auto_pending and "已登录" in s:
+            QTimer.singleShot(1200, self.startup)
+        color = "#087651" if "已登录" in s else "#a4500b"
+        self.webstate.setStyleSheet(f"font-weight:bold;color:{color};padding:6px")
+
+    def log(self, s):
+        self.console.appendPlainText(datetime.now().strftime("%H:%M:%S") + "    " + s)
+
+    def refresh(self):
+        self.store.put("rules", list(map(asdict, self.rules)))
+        fill(
+            self.rt,
+            [
+                [
+                    "启用" if r.enabled else "停用",
+                    r.reason,
+                    r.materials,
+                    r.colors,
+                    r.layout,
+                    r.target,
+                    r.minimum,
+                    r.cutoff,
+                    "允许超量" if r.exceed else "移至下批",
+                ]
+                for r in self.rules
+            ],
+        )
+        self.stats.setText(
+            f"已启用 {sum(r.enabled for r in self.rules)} 条规则     /     跟随网页日期     /     急单优先，同级按推送时间升序"
+        )
+
+    def edit(self, action):
+        if self.busy or self.schedule:
+            return self.log("请先停止任务")
+        i = self.rt.currentRow()
+        if action != "新增" and i < 0:
+            return
+        r = Rule() if action == "新增" else self.rules[i]
+        if action == "删除":
+            if not confirm(self, "删除规则", "确认删除当前规则？"):
+                return
+            self.rules.pop(i)
+        elif action == "启停":
+            r.enabled = not r.enabled
+        elif action == "复制":
+            self.rules.insert(i + 1, Rule(**{**asdict(r), "enabled": False}))
+            i += 1
+        elif action in ("上移", "下移"):
+            j = i + (1 if action == "下移" else -1)
+            if not 0 <= j < len(self.rules):
+                return
+            self.rules[i], self.rules[j] = self.rules[j], r
+            i = j
+        else:
+            d = QDialog(self)
+            d.setWindowTitle(action + "建批规则")
+            d.setMinimumWidth(560)
+            f = QFormLayout(d)
+            reason = combo(["单件", "多件", "成品"])
+            reason.setCurrentText(r.reason)
+            mat = ChoiceButton("材质", r.materials if action == "修改" else "")
+            col = ChoiceButton("颜色", r.colors if action == "修改" else "")
+            target = spin(r.target)
+            minimum = spin(r.minimum)
+            cutoff = QTimeEdit(QTime.fromString(r.cutoff, "HH:mm"))
+            cutoff.setDisplayFormat("HH:mm")
+            exceed = combo(["整单移至下一批", "允许本批超量"])
+            exceed.setCurrentIndex(int(r.exceed))
+            for name, w in zip(
+                [
+                    "挂起原因",
+                    "材质（多选）",
+                    "颜色（多选）",
+                    "目标张数",
+                    "最低成批张数",
+                    "尾单截止",
+                    "加入整单会超量时",
+                ],
+                [reason, mat, col, target, minimum, cutoff, exceed],
+            ):
+                f.addRow(name, w)
+            f.addRow(QLabel("单笔超过目标时单独成批，始终保持整单。"))
+            save = button("保存规则", lambda: None, True)
+            save.setAutoDefault(False)
+
+            def validate():
+                if (
+                    not mat.current
+                    or not col.current
+                    or minimum.value() > target.value()
+                ):
+                    QMessageBox.warning(
+                        d, "规则无效", "请选择材质和颜色，最低张数不得超过目标。"
+                    )
+                    return
+                d.accept()
+
+            save.clicked.connect(validate)
+            sync = RuleSync(d, self.worker, reason, mat, col, save)
+            f.insertRow(3, sync)
+            f.addRow(save)
+            d.finished.connect(d.deleteLater)
+            if not d.exec():
+                return
+            new = Rule(
+                reason.currentText(),
+                mat.value(),
+                col.value(),
+                target.value(),
+                minimum.value(),
+                cutoff.time().toString("HH:mm"),
+                bool(exceed.currentIndex()),
+                r.enabled,
+            )
+            if not new.colors or not new.materials or new.minimum > new.target:
+                return QMessageBox.warning(
+                    self, "规则无效", "请填写材质和颜色，最低张数不得超过目标。"
+                )
+            if action == "新增":
+                i = len(self.rules)
+                self.rules.append(new)
+            else:
+                self.rules[i] = new
+        self.refresh()
+        self.rt.selectRow(i)
+
+    def history(self):
+        self.records = self.store.db.execute(
+            "select * from history order by id desc limit 500"
+        ).fetchall()
+        fill(
+            self.ht,
+            [
+                [j, t, s, no, d["rule"]["reason"], d["total"], d["layout"]]
+                for j, t, s, no, data in self.records
+                for d in [json.loads(data)]
+            ],
+        )
+
+    def detail(self):
+        i = self.ht.currentRow()
+        if i < 0:
+            return
+        d = QDialog(self)
+        d.setWindowTitle("批次明细")
+        l = QVBoxLayout(d)
+        text = QPlainTextEdit(
+            json.dumps(json.loads(self.records[i][4]), ensure_ascii=False, indent=2)
+        )
+        text.setReadOnly(True)
+        l.addWidget(text)
+        d.resize(660, 520)
+        d.exec()
+
+    def resolve(self, ok):
+        i = self.ht.currentRow()
+        if i < 0 or self.busy or self.schedule or self.records[i][2] != "待核实":
+            return
+        no = ""
+        if ok:
+            no, yes = QInputDialog.getText(
+                self, "核实结果", "请输入已核对全部条码的批次号"
+            )
+            if not yes or not no.strip():
+                return
+        elif not confirm(
+            self, "解除锁定", "确定已在 ERP 逐条核实本批未创建？解锁后可能重新提交。"
+        ):
+            return
+        self.store.finish(self.records[i][0], no.strip())
+        self.history()
+
+    def ask(self, desc):
+        self.worker.accept = confirm(self, "确认真实审核并建批？", desc)
+        self.worker.reply.set()
+
+    def begin(self):
+        if self.busy or self.schedule:
+            return
+        if self.browser is None:
+            self.open_factory()
+            return
+        trigger = self.trigger.currentIndex()
+        points = clean(self.times.text()).split(",")
+        if trigger == 2 and not all(
+            re.fullmatch(r"([01]\d|2[0-3]):[0-5]\d", v) for v in points
+        ):
+            return QMessageBox.warning(self, "时间无效", "请使用 09:00,17:00 格式")
+        if self.mode.currentIndex() and not confirm(
+            self,
+            "开启真实操作",
+            self.scope_label.text()
+            + "\n将按当前网页日期真实审核并建批，请核对工厂、日期和规则。",
+        ):
+            return
+        for k, v in [
+            ("times", self.times.text()),
+            ("interval", self.interval.value()),
+            ("urgent", self.urgent.value()),
+        ]:
+            self.store.put(k, v)
+        if trigger:
+            self.schedule = (trigger, points)
+            self.last = ""
+            self.next = datetime.now()
+            self.state.setText("调度中")
+            self.log("调度已启动，配置已锁定。请保持程序运行。")
+            for c in (
+                self.mode,
+                self.key,
+                self.trigger,
+                self.interval,
+                self.urgent,
+                self.times,
+            ):
+                c.setEnabled(False)
+            self.tick()
+        else:
+            self.start("run")
+
+    def edit_nodes(self):
+        if self.busy or self.schedule:
+            return self.log("请先等待当前任务结束或停止自定义调度")
+        d = QDialog(self)
+        d.setWindowTitle("早班后自动模拟 · 本日有效")
+        layout = QVBoxLayout(d)
+        layout.addWidget(QLabel("每行可填多个时间，如 09:30,13:20。留空不运行。成品忽略材质，生产不限颜色。"))
+        grid = QGridLayout()
+        layout.addLayout(grid)
+        controls = []
+        for j, title in enumerate(["时间节点", "材质（逗号组合）", "类型"]):
+            grid.addWidget(QLabel(title), 0, j)
+
+        def add(values):
+            t, m, k = values
+            kind = combo(["单件和多件", "单件", "多件", "成品"])
+            kind.setCurrentText(k)
+            fields = (QLineEdit(t), QLineEdit(m), kind)
+            controls.append(fields)
+            for j, widget in enumerate(fields):
+                grid.addWidget(widget, len(controls), j)
+            kind.currentTextChanged.connect(lambda v: fields[1].setEnabled(v != "成品"))
+            fields[1].setEnabled(k != "成品")
+
+        for values in self.store.get("nodes", NODE_DEFAULTS):
+            add(values)
+
+        def save():
+            entries = [[t.text(), m.text(), k.currentText()] for t, m, k in controls]
+            try:
+                node_schedule(entries)
+            except ValueError as ex:
+                return QMessageBox.warning(d, "节点配置", str(ex))
+            self.store.put("nodes", entries)
+            if self.node_day == datetime.now().date():
+                self.arm_nodes()
+            d.accept()
+
+        layout.addWidget(QLabel("早班完成后自动模拟后续节点。单件和多件各自成批，成品统一建批。"))
+        row(layout, button("新增一行", lambda: add(["", "", "单件"])), None,
+            button("保存节点", save, True))
+        d.exec()
+
+    def arm_nodes(self):
+        now = datetime.now()
+        self.node_day = now.date()
+        self.nodes = {t: rules for t, rules in node_schedule(self.store.get("nodes", [])).items()
+                      if t >= now.strftime("%H:%M") and t not in self.ran_nodes}
+        self.log("今日待模拟节点 · " + ("、".join(sorted(self.nodes)) or "无"))
+
+    def tick(self):
+        if not self.busy and not self.schedule and self.nodes and not self.worker.pause.is_set():
+            now = datetime.now()
+            if self.node_day != now.date():
+                self.nodes.clear()
+                return
+            point = min(self.nodes)
+            if point <= now.strftime("%H:%M"):
+                self.ran_nodes.add(point)
+                self.log("节点模拟 · " + point)
+                self.start("node", (0, "", self.node_factory), self.nodes.pop(point))
+                return
+        if self.busy or not self.schedule or self.worker.pause.is_set():
+            return
+        kind, points = self.schedule
+        now = datetime.now()
+        if (kind == 1 and now >= self.next) or (
+            kind == 2 and now.strftime("%H:%M") in points and self.last != str(now)[:16]
+        ):
+            self.last = str(now)[:16]
+            self.start("run")
+
+    def start(self, action, boot=None, node_rules=None):
+        if self.busy or (self.schedule and action != "run"):
+            return
+        self.auto_pending = False
+        self.action = action
+        if action == "morning":
+            if self.node_day != datetime.now().date():
+                self.ran_nodes = set()
+            self.nodes.clear()
+        rules = node_rules or (morning_rules() if action == "morning" else self.rules)
+        mode, key, factory = boot or (self.mode.currentIndex(), self.key.text().strip(), None)
+        if action in ("run", "demo", "morning", "node"):
+            self.reset_results(
+                ({"morning": "早班 · ", "node": "节点 · "}.get(action, ""))
+                + ("示例" if action == "demo" else self.mode.itemText(mode).split(" ·")[0])
+                + "  "
+                + datetime.now().strftime("%H:%M:%S"), rules
+            )
+            self.summary.setText("正在查询，表格将逐行更新。")
+        self.busy = True
+        if self.browser and action in ("run", "morning", "node"):
+            self.browser.setEnabled(False)
+        self.state.setText("执行中")
+        self.worker.stop.clear()
+        self.worker.pause.clear()
+        self.worker.queue.put(
+            (
+                action,
+                rules, mode, key, self.urgent.value(), factory,
+            )
+        )
+
+    def pause(self):
+        if not (self.busy or self.schedule or self.nodes):
+            return
+        if self.worker.pause.is_set():
+            self.worker.pause.clear()
+            self.state.setText("已继续")
+        else:
+            self.worker.pause.set()
+            self.state.setText("将在安全点暂停")
+
+    def stop(self):
+        self.auto_pending = False
+        self.nodes.clear()
+        self.node_day = None
+        self.schedule = None
+        self.worker.stop.set()
+        self.worker.pause.clear()
+        for c in (
+            self.mode,
+            self.key,
+            self.trigger,
+            self.interval,
+            self.urgent,
+            self.times,
+        ):
+            c.setEnabled(True)
+        self.state.setText("正在停止" if self.busy else "已停止")
+
+    def done(self, success):
+        if self.browser:
+            self.browser.setEnabled(True)
+        self.busy = False
+        if success and self.action == "morning":
+            self.node_factory = self.worker.factory_id
+            self.arm_nodes()
+        if not success:
+            if self.action in ("run", "demo", "morning", "node"):
+                for i in range(self.results.rowCount()):
+                    if self.results.item(i, 3).text() in ("待查询", "查询中"):
+                        self.set_result(i, None, "未完成", "任务提前中止")
+                self.summary.setText("本轮已中止，请查看详细日志。")
+            self.stop()
+            self.log("本轮已停止，请按上方具体提示处理。")
+            QApplication.alert(self)
+            QApplication.beep()
+            self.state.setText("任务中止，请查看日志")
+        else:
+            self.state.setText("调度中" if self.schedule else "就绪")
+        self.next = datetime.now() + timedelta(minutes=self.interval.value())
+        self.history()
+
+    def closeEvent(self, event):
+        self.stop()
+        if self.busy:
+            event.ignore()
+            self.log("等待当前操作结束后请再关闭。")
+            return
+        if self.browser:
+            self.browser.closed = True
+        self.worker.closing.set()
+        self.worker.queue.put(None)
+        self.worker.wait()
+        if self.browser:
+            self.browser.dispose()
+        event.accept()
+
+
+if __name__ == "__main__":
+    app = QApplication(sys.argv)
+    root = Path(os.environ["LOCALAPPDATA"]) / "FangguoBatch"
+    if "--smoke" in sys.argv or "--web-smoke" in sys.argv:
+        import tempfile
+
+        root = Path(tempfile.mkdtemp())
+    root.mkdir(parents=True, exist_ok=True)
+    lock = QLockFile(str(root / "running.lock"))
+    if not lock.tryLock(0):
+        QMessageBox.warning(None, "方果自动建批", "本机当前用户已有实例运行")
+        sys.exit(1)
+    app.setStyle("Fusion")
+    app.setStyleSheet("""
+    QWidget{font:14px 'Microsoft YaHei UI';color:#192f49;background:#f4f7fb}
+    QLabel#title{font-size:23px;font-weight:bold;color:#153657}
+    QTabBar::tab{padding:12px 30px;color:#556987}
+    QTabBar::tab:selected{color:#115cc1;border-bottom:3px solid #1966cb;background:white}
+    QTabWidget::pane{border:1px solid #dae3ed}
+    QPushButton,QLineEdit,QComboBox,QSpinBox,QTimeEdit{background:white;border:1px solid #ccd9e7;border-radius:6px;padding:8px 12px}
+    QPushButton:hover{border-color:#176ade;color:#176ade}
+    QPushButton#primary{background:#155ac0;color:white;border:none;padding:10px 24px}
+    QTableWidget,QPlainTextEdit{background:white;alternate-background-color:#edf4fa;border:1px solid #dae3ed;padding:6px;selection-background-color:#2465b8;selection-color:white}
+    QHeaderView::section{background:#e6edf6;padding:8px;border:none}
+    """)
+    win = Window(root)
+    if "--web-smoke" in sys.argv:
+        win.setAttribute(Qt.WA_DontShowOnScreen)
+    win.show()
+    if "--web-smoke" in sys.argv:
+        win.open_factory()
+
+        def check_login():
+            win.browser.page().runJavaScript(
+                "location.hostname==='fangguo.com' && document.body.innerText.includes('密码登录')",
+                1,
+                lambda ok: win.close() if ok else None,
+            )
+
+        for ms in (5000, 10000, 16000):
+            QTimer.singleShot(ms, check_login)
+        QTimer.singleShot(20000, lambda: app.exit(3))
+    elif "--smoke" not in sys.argv:
+        win.auto_pending = True
+        win.open_factory()
+    if "--smoke" in sys.argv:
+        win.worker.done.connect(lambda ok: QTimer.singleShot(100, win.close))
+        win.start("demo")
+    sys.exit(app.exec())
