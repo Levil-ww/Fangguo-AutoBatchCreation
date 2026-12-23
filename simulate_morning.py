@@ -37,7 +37,7 @@ def replay(*args):
             assert status == "模拟"
             d = json.loads(data)
             item = d["items"][0]
-            label = "成品" if item["kind"] else d["rule"]["materials"]
+            label = "成品"+item["kind"] if item["kind"] else d["rule"]["materials"]
             result.append(f'{label} {d["total"]}')
         assert not w.store.blocked()
         return " → ".join(result)

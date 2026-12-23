@@ -57,7 +57,7 @@ def fetch(key, day, check, audited=False, stats=None, period=None):
     raise ValueError("超出查询页数限制")
 
 
-def enrich(items, rows):
+def enrich(items, rows, partners=None):
     out = []
     for x in items:
         if x.code not in rows:
@@ -87,7 +87,7 @@ def enrich(items, rows):
     for x in out:
         totals[x.order] = totals.get(x.order, 0) + x.qty
     return [
-        replace(x, ok=x.ok and totals[x.order] == int(rows[x.code][0]["num"]))
+        replace(x, ok=x.ok and totals[x.order] + len((partners or {}).get(x.order, {})) == int(rows[x.code][0]["num"]))
         for x in out
     ]
 

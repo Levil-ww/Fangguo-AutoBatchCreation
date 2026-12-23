@@ -170,6 +170,26 @@ async function fangguoPage(cmd) {
     const mat=material(),col=color();
     mat.dataset.fgMaterial="1";col.dataset.fgColor="1";
     await clear(col);await clear(mat);
+    if(cmd.rule.node || cmd.rule.morning){
+      const selectors=all(".el-select");
+      const single=selectors.find(e=>e.dataset.fgKind||text(e)==="单/多件"||e.querySelector('input[placeholder="单/多件"]'))
+        ||selectors.find(e=>["单件","多件"].includes(text(e)));
+      if(single){
+        single.dataset.fgKind="1";
+        await clear(single);
+        if(text(single) && text(single)!=="单/多件"){
+          for(const el of [single,single.querySelector(".el-select__wrapper")].filter(Boolean)){
+            el.dispatchEvent(new MouseEvent("mouseenter"));
+            el.dispatchEvent(new MouseEvent("mouseover",{bubbles:true}));
+          }
+          await sleep(180);
+          const reset=single.querySelector(".el-select__clear,.el-icon-circle-close");
+          if(!reset)fail("请先清空单/多件下拉筛选");
+          click(reset);await sleep(200);
+          if(["单件","多件"].includes(text(single)))fail("单/多件下拉筛选未清空");
+        }
+      }
+    }
     const pending=all("button,label,.el-radio-button__inner,.el-radio__label,span").find(e=>text(e)==="未审核"&&!e.closest(".virtual-table-row-tr"));
     if(!pending)fail("请先切换至未审核");
     click(pending);
@@ -179,12 +199,18 @@ async function fangguoPage(cmd) {
       const name=text(el).match(/^(正常单|单件|多件|成品|退货|补差价|作废\/锁单)\s*[(（]/)?.[1];
       if(!name)continue;
       found.add(name);
-      const finishedOnly=cmd.rule.reason==="成品" && (cmd.rule.morning || cmd.rule.node);
+      const finishedOnly=cmd.rule.node || (cmd.rule.reason==="成品" && cmd.rule.morning);
       const wanted=(!finishedOnly && name==="正常单")||name===cmd.rule.reason;
       if(el.querySelector("input")?.checked!==wanted){click(el);await sleep(130)}
       if(el.querySelector("input")?.checked!==wanted)fail("挂起原因未生效");
     }
     if(!found.has("正常单")||!found.has(cmd.rule.reason))fail("挂起原因不可用");
+    if(cmd.rule.finished_kind){
+      const box=one(all(".el-select").filter(e=>e.dataset.fgKind||text(e)==="单/多件"),"找不到单/多件下拉框");
+      click(box.querySelector(".el-select__wrapper")||box);
+      click(await wait(()=>all(".el-select-dropdown__item").find(e=>text(e)===cmd.rule.finished_kind),"单多选项未找到"));
+      await wait(()=>text(box)===cmd.rule.finished_kind,"单多筛选未生效");
+    }
     await search();
     if(cmd.op==="options"){
       const result={materials:[],colors:[]};

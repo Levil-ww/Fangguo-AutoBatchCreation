@@ -149,7 +149,7 @@ class RuleSync(QWidget):
         reason = self.reason.currentText()
         factory = self.worker.factory_id or store.get("last_option_factory", "")
         catalog = store.get("options:" + factory + ":" + reason, {})
-        rules = store.get("rules", [])
+        rules = store.get("followup_rules", store.get("rules", []))
         preferred = [r for r in rules if r["reason"] == reason]
 
         def values(field):
@@ -169,7 +169,7 @@ class RuleSync(QWidget):
         self.note.setText(
             f"本地选项 · 工厂 {factory} · 更新于 {stamp}"
             if stamp
-            else "使用已有规则和常用颜色，缺少选项时可同步。"
+            else "使用已有材质，缺少选项时可同步。"
         )
 
     def disconnect_sync(self, *_):

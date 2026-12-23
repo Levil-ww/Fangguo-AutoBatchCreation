@@ -10,10 +10,13 @@ def date(s):
     return datetime.strptime(re.sub(r"\s", "", s), "%Y-%m-%d%H:%M:%S")
 
 
-def parse(rows, reason, api_rows=None):
+def parse(rows, reason, api_rows=None, partners=None):
     result = []
     seen = {}
-    pending = incomplete_orders(rows)
+    pending = incomplete_orders(rows, partners)
+    visible = {}
+    for row in rows:
+        visible.setdefault(row["订单号"], set()).add(row["条码"].strip())
     for d in rows:
         if not d.get("审核状态"):
             raise ValueError("无法读取审核状态")
@@ -48,7 +51,7 @@ def parse(rows, reason, api_rows=None):
             continue
         seen[code] = d
         if d["订单号"] in pending:
-            issues.append(f"整单未齐或件数冲突，网页总件数 {d.get('总件数') or '未知'}")
+            issues.append(f"本筛选命中 {len(visible[d['订单号']])} 个完整条码，网页总件数 {d.get('总件数') or '未知'}")
         result.append(
             Item(
                 d["订单号"],
@@ -63,16 +66,17 @@ def parse(rows, reason, api_rows=None):
                 d.get("单多", "") if reason == "成品" else "",
                 d.get("型号", ""),
                 "，".join(issues),
+                int(d["总件数"]) if d.get("总件数") else None,
             )
         )
     if api_rows is not None:
         from api import enrich
 
-        return enrich(result, api_rows)
+        return enrich(result, api_rows, partners)
     return result
 
 
-def incomplete_orders(rows):
+def incomplete_orders(rows, partners=None):
     groups = {}
     for d in rows:
         codes, totals = groups.setdefault(d["订单号"], (set(), set()))
@@ -80,6 +84,13 @@ def incomplete_orders(rows):
         total = d.get("总件数", "")
         if total:
             totals.add(int(total))
+    for order, (codes, totals) in groups.items():
+        other = (partners or {}).get(order, {})
+        if codes.intersection(other):
+            raise ValueError("同一完整条码同时出现在生产和成品中")
+        if totals and other:
+            codes.update(other)
+            totals.update(other.values())
     return {
         key
         for key, (codes, totals) in groups.items()

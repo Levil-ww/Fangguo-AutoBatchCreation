@@ -1,4 +1,4 @@
-from dataclasses import dataclass, asdict
+from dataclasses import dataclass, asdict, replace
 from datetime import datetime, timedelta
 from collections import defaultdict
 import sqlite3, json
@@ -16,20 +16,28 @@ class Rule:
     enabled: bool = True
     morning: bool = False
     node: bool = False
+    finished_kind: str = ""
 
     @property
     def label(self):
         if (self.morning or self.node) and self.reason == "成品":
-            return "成品 · 不限单多、材质和颜色"
+            return f"成品 · {self.finished_kind or '不限单多'} · 不限材质和颜色"
         return " · ".join((self.reason, self.materials, self.colors or "不限颜色"))
 
     @property
     def layout(self):
         return "货架成品" if self.reason == "成品" else "生产"
 
+    def for_items(self, items):
+        if self.reason == "成品" or not items:
+            return self
+        present = {x.material for x in items}
+        names = [m for m in self.materials.split(",") if m in present]
+        return replace(self, materials=",".join(names)) if names else self
+
     def matches(self, x):
         if (self.morning or self.node) and self.reason == "成品":
-            return x.reason == "成品"
+            return x.reason == "成品" and (not self.finished_kind or x.kind == self.finished_kind)
         return (
             x.reason == self.reason
             and x.material in self.materials.split(",")
@@ -51,6 +59,29 @@ class Item:
     kind: str = ""
     model: str = ""
     exclusion: str = ""
+    order_total: int | None = None
+
+
+def cross_rule_orders(results):
+    """Compare complete barcodes across successful queries without mixing layouts."""
+    orders = defaultdict(dict)
+    for index, items in results.items():
+        for x in items:
+            orders[x.order].setdefault(index, {})[x.code] = x.order_total
+    for order, parts in orders.items():
+        if len(parts) < 2:
+            continue
+        codes = {code for part in parts.values() for code in part}
+        totals = {n for part in parts.values() for n in part.values() if n is not None}
+        if not totals:
+            continue
+        if totals == {len(codes)}:
+            state = "跨规则已找齐"
+        elif len(totals) == 1 and len(codes) < next(iter(totals)):
+            state = "跨规则仍缺条码"
+        else:
+            state = "跨规则件数冲突"
+        yield order, parts, state, len(codes), sorted(totals)
 
 
 def held_model(x, now):
@@ -59,11 +90,38 @@ def held_model(x, now):
     )
 
 
+def followup_rules(rules):
+    """Resolve overlaps in the configured order before querying the ERP."""
+    seen = set()
+    result = []
+    for r in rules:
+        if not r.enabled:
+            continue
+        finished = r.reason == "成品"
+        names = ["成品"] if finished else r.materials.split(",")
+        fresh = []
+        for name in names:
+            key = (r.reason, name.strip())
+            if key[1] and key not in seen:
+                seen.add(key)
+                fresh.append(key[1])
+        if fresh:
+            result.append(replace(r, node=True, morning=False, colors="", finished_kind="",
+                                  materials="" if finished else ",".join(fresh),
+                                  minimum=1 if finished else r.minimum))
+    return result
+
+
+def shift_action(now):
+    return "morning" if (now.hour, now.minute) < (8, 20) else "run"
+
+
 def morning_rules():
     return [
         Rule(materials=material, minimum=1, morning=True)
         for material in ("吸水皮革", "双面格,防辣椒油")
-    ] + [Rule(reason="成品", materials="", colors="", minimum=1, morning=True)]
+    ] + [Rule(reason="成品", materials="", colors="", minimum=1, morning=True, finished_kind=k)
+         for k in ("单件", "多件")]
 
 
 def morning_batches(groups, rule):
@@ -86,7 +144,7 @@ def count(batch):
     return sum(i.qty for i in batch)
 
 
-def plan(items, rules, now, urgent=60, blocked=(), period=None):
+def plan(items, rules, now, urgent=60, blocked=(), period=None, limits=None):
     groups = defaultdict(list)
     seen = {}
     for x in items:
@@ -97,10 +155,10 @@ def plan(items, rules, now, urgent=60, blocked=(), period=None):
                 raise ValueError("条码信息冲突，请刷新")
             continue
         seen[x.code] = x
-        groups[x.order].append(x)
+        groups[(x.order, x.reason == "成品")].append(x)
     pools = defaultdict(list)
     skipped = []
-    for key, g in groups.items():
+    for (key, _), g in groups.items():
         if any(
             not x.ok or held_model(x, now)
             or (
@@ -135,7 +193,13 @@ def plan(items, rules, now, urgent=60, blocked=(), period=None):
             batches.extend((n, b) for b in morning_batches(sorted(pools[n], key=priority), r))
             continue
         b = []
+        remaining = limits.get(n) if limits is not None else None
         for g in sorted(pools[n], key=priority):
+            if remaining is not None:
+                if count(g) > remaining:
+                    waiting.extend(g)
+                    continue
+                remaining -= count(g)
             if (
                 b
                 and (not r.exceed or count(g) > r.target)
@@ -188,9 +252,21 @@ class Store:
             "select id from history where status='待核实'"
         ).fetchall()
 
-    def record(self, r, b, status="待核实"):
+    def verified_parts(self, factory):
+        parts = {"成品": {}, "多件": {}}
+        for (details,) in self.db.execute("select details from history where status='已核实'"):
+            data = json.loads(details)
+            if not factory or data.get("factory") != factory:
+                continue
+            for x in data["items"]:
+                if x["reason"] in parts and x.get("order_total"):
+                    parts[x["reason"]].setdefault(x["order"], {})[x["code"]] = x["order_total"]
+        return parts
+
+    def record(self, r, b, status="待核实", factory=None):
         data = json.dumps(
             dict(
+                factory=factory,
                 rule=asdict(r),
                 layout=r.layout,
                 total=count(b),

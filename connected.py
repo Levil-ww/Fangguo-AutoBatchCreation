@@ -1,7 +1,8 @@
 import time, queue
 from dataclasses import asdict
 from datetime import datetime
-from order_rows import parse, incomplete
+from order_rows import parse, incomplete_orders
+from engine import Rule
 import api
 
 
@@ -76,6 +77,8 @@ class ConnectedERP:
 
     def login(self):
         self.scope, self.period = self.inspect()
+        self.partner_cache = {}
+        self.verified_parts = {}
 
     def ensure_scope(self):
         if self.inspect()[0] != self.scope:
@@ -84,7 +87,31 @@ class ConnectedERP:
     def diagnosis(self, ex):
         return f"{self.stage} · {str(ex)[:200]}"
 
+    def partners(self, r, data):
+        if not incomplete_orders(data) or r.reason not in ("成品", "多件"):
+            return {}
+        reason = "多件" if r.reason == "成品" else "成品"
+        if reason not in self.partner_cache:
+            self.report(f"按订单号和完整条码核对另一类明细 · {reason}")
+            other = Rule(reason=reason, materials="", colors="", node=True)
+            self.check()
+            self.ensure_scope()
+            reply = self.call("query", rule=asdict(other))
+            self.check()
+            self.ensure_scope()
+            lookup = getattr(self, "verified_parts", {}).get(reason, {})
+            for d in reply["rows"]:
+                if (d.get("挂起状态") != reason or d.get("审核状态") != "未审核"
+                    or d.get("商品类型") != ("成品" if reason == "成品" else "半成品")
+                    or not d.get("总件数")):
+                    continue
+                lookup.setdefault(d["订单号"], {})[d["条码"].strip()] = int(d["总件数"])
+            self.partner_cache[reason] = lookup
+        return self.partner_cache[reason]
+
     def query(self, r, api_rows=None):
+        if not hasattr(self, "partner_cache"):
+            self.partner_cache = {}
         self.stage = "内置方果 · 查询" + r.reason
         self.check()
         self.ensure_scope()
@@ -100,9 +127,19 @@ class ConnectedERP:
         self.report(
             f"命中 {self.counts[0]} 单 / {self.counts[1]} 码 " + self.empty_reason
         )
-        items = parse(data, r.reason, api_rows)
+        before = len(self.partner_cache)
+        partners = self.partners(r, data)
+        if len(self.partner_cache) != before:
+            self.check()
+            self.ensure_scope()
+            reply = self.call("query", rule=asdict(r))
+            self.check()
+            self.ensure_scope()
+            data = reply["rows"]
+            self.counts = (len({d["订单号"] for d in data}), len({d["条码"] for d in data}))
+        items = parse(data, r.reason, api_rows, partners)
         if r.reason == "成品" and api_rows is None and any(
-            not x.ok and "整单未齐" not in x.exclusion for x in items
+            not x.ok and "本筛选命中" not in x.exclusion for x in items
         ):
             self.report("成品状态异常，重新查询一次核对")
             self.check()
@@ -112,12 +149,15 @@ class ConnectedERP:
             self.ensure_scope()
             data = retry["rows"]
             self.empty_reason = retry.get("note", "")
-            items = parse(data, r.reason)
+            items = parse(data, r.reason, partners=partners)
             self.counts = (len({x.order for x in items}), len(items))
             self.report(f"复查命中 {self.counts[0]} 单 / {self.counts[1]} 码")
-        self.partial = incomplete(data)
+        self.partial = len(incomplete_orders(data, partners))
+        matched = incomplete_orders(data) - incomplete_orders(data, partners)
+        for order in matched:
+            self.report(f"订单 {order} · 生产和成品分别分批 · 另一类条码 " + "、".join(partners[order]))
         if self.partial:
-            self.report(f"已按条码计张，{self.partial} 单未齐，整单暂缓")
+            self.report(f"已按条码计张，{self.partial} 单在本筛选中条码数与总件数不符")
         if any(
             not r.matches(x) or not self.period[0] <= x.pushed <= self.period[1]
             for x in items

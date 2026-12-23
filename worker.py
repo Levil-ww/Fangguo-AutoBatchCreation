@@ -9,6 +9,7 @@ class Worker(QThread):
     options_ready = Signal(str, object)
     web_request = Signal(object)
     message = Signal(str)
+    actual_rule = Signal(int, str)
     result = Signal(int, object, str, str)
     summary = Signal(str)
     display = Signal(str)
@@ -16,6 +17,7 @@ class Worker(QThread):
     api_state = Signal(str)
     done = Signal(bool)
     ask = Signal(str)
+    quantities = Signal(object)
 
     def __init__(self, root):
         super().__init__()
@@ -138,7 +140,7 @@ class Worker(QThread):
         self.store.db.close()
         self.erp.close()
 
-    def execute(self, action, rules, mode, key, urgent, factory=None):
+    def execute(self, action, rules, mode, key, urgent, factory=None, choose=False):
         log = self.message.emit
         now = datetime.now()
         if action == "login":
@@ -160,7 +162,7 @@ class Worker(QThread):
         if action == "morning":
             self.simulated = set()
         blocked = self.store.blocked()
-        if action == "node":
+        if action in ("node", "run") and not mode:
             blocked.update(getattr(self, "simulated", set()))
         live = action != "demo"
         if live and mode and self.store.pending():
@@ -178,6 +180,7 @@ class Worker(QThread):
                 self.refresh_session()
                 if factory and self.erp.scope["factory"] != factory:
                     raise ValueError("启动建批绑定的工厂不一致")
+                self.erp.verified_parts = self.store.verified_parts(self.erp.scope["factory"])
                 period = self.erp.period
                 log(
                     f"绑定工厂 {self.erp.scope['factory']} · {period[0]} 至 {period[1]}"
@@ -185,8 +188,10 @@ class Worker(QThread):
             rows = self.lookup(key, now, period) if key else None
             if rows == {} and not mode:
                 log("接口无可用条码，本轮仅做网页模拟，张数未经接口核对。")
-            for i, r in enumerate(x for x in rules if x.enabled):
-                if action == "morning" and r.reason == "成品":
+            results, notices = {}, {}
+            rules = [x for x in rules if x.enabled]
+            for i, r in enumerate(rules):
+                if action == "morning" and r.finished_kind == "单件":
                     production, _, excluded_orders = plan(
                         items, rules, now, urgent, blocked, period
                     )
@@ -203,7 +208,7 @@ class Worker(QThread):
                     found = self.erp.query(r, rows if rows or mode else None)
                 except Exception as ex:
                     reason = self.erp.diagnosis(ex)
-                    status = "查询异常"
+                    status = "列表未读全" if "缺少序号" in str(ex) else "查询异常"
                     if isinstance(ex, InterruptedError):
                         status = "已停止"
                     elif "Timeout" in str(ex):
@@ -232,6 +237,11 @@ class Worker(QThread):
                     if "已登录" not in self.refresh_session():
                         raise RuntimeError("请登录工厂端后重试")
                     continue
+                actual = r.for_items(found)
+                if actual != r:
+                    rules[i] = r = actual
+                    self.actual_rule.emit(i, r.label)
+                    log("本轮实际命中 · " + r.label)
                 log(
                     f"网页核对通过 {sum(x.ok for x in found)} 条，排除 {sum(not x.ok for x in found)} 条"
                 )
@@ -251,7 +261,7 @@ class Worker(QThread):
                     for x in found:
                         if x.ok:
                             continue
-                        note = f"条码尾号 {x.code[-4:]} · {x.exclusion or '接口状态或整单件数未通过'}"
+                        note = f"订单 {x.order} · 条码 {x.code} · {x.exclusion or '接口状态或整单件数未通过'}"
                         log(note)
                         details.append(note)
                     detail = f"通过 {len(found)-excluded} 张，排除 {excluded} 张。" + "；".join(details)
@@ -259,7 +269,9 @@ class Worker(QThread):
                     status = f"型号暂缓 {held} 张"
                     detail += " 10:30 前排除裁剪有图或缺少型号的订单。"
                 if partial:
-                    status = f"{partial} 单未齐 · 暂缓"
+                    status = f"{partial} 单本筛选未齐 · 暂缓"
+                    notices[i] = (self.erp.counts, partial, detail)
+                results[i] = found
                 self.result.emit(
                     i,
                     self.erp.counts,
@@ -275,9 +287,28 @@ class Worker(QThread):
                     ),
                 )
                 items.extend(found)
+            extra = defaultdict(list)
+            complete = defaultdict(int)
+            enabled = [r for r in rules if r.enabled]
+            for order, parts, state, seen, totals in cross_rule_orders(results):
+                labels = "；".join(f"{enabled[j].label}：{', '.join(part)}" for j, part in parts.items())
+                layouts = {enabled[j].layout for j in parts}
+                outcome = "按生产和成品分别核对" if len(layouts) == 2 else "按同类整单核对"
+                info = f"订单 {order} · {state} {seen}/{'、'.join(map(str, totals))} · {labels} · {outcome}"
+                log(info)
+                for j in parts:
+                    extra[j].append(info)
+                    if state == "跨规则已找齐":
+                        complete[j] += 1
+            for j in extra:
+                if j in notices:
+                    counts, partial, detail = notices[j]
+                    status = f"暂缓 {partial} 单 · 跨规则齐 {complete[j]} 单"
+                    self.result.emit(j, counts, status, "；".join(extra[j] + [detail]))
         else:
             mode = 0
             items = demo(now)
+            results, notices = {}, {}
             for i, r in enumerate(x for x in rules if x.enabled):
                 matched = [x for x in items if r.matches(x)]
                 self.result.emit(
@@ -287,8 +318,24 @@ class Worker(QThread):
                     "仅用于演示",
                 )
         self.check()
+        limits = None
+        if choose and action == "run":
+            rules = [replace(r, minimum=1) for r in rules]
+            available, _, _ = plan(items, rules, now, urgent, blocked, period)
+            counts = defaultdict(int)
+            for index, batch in available:
+                counts[index] += count(batch)
+            if counts:
+                self.reply.clear()
+                self.limits = None
+                self.quantities.emit([(i, rules[i].label, counts[i]) for i in sorted(counts)])
+                while not self.reply.wait(0.2):
+                    self.check()
+                if self.limits is None:
+                    raise InterruptedError("取消数量选择")
+                limits = self.limits
         batches, waiting, skipped = plan(
-            items, rules, now, urgent, blocked, period
+            items, rules, now, urgent, blocked, period, limits
         )
         remaining = batches
         if action == "morning":
@@ -297,7 +344,7 @@ class Worker(QThread):
             sizes = ["、".join(str(count(b)) for j, b in batches if j == i) or "无"
                      for i in range(len(rules))]
             split = "   ".join(f"{name} {size}" for name, size in zip(
-                ("吸水皮革", "双面格及防辣椒油", "成品"), sizes))
+                ("吸水皮革", rules[1].materials, "成品单件", "成品多件"), sizes))
             log("各批张数 · " + split)
         log(
             f"计划 {len(batches)} 批   ·   等待 {count(waiting)} 张   ·   排除或未匹配 {len(skipped)} 单"
@@ -318,7 +365,7 @@ class Worker(QThread):
         log = self.message.emit
         for index, b in batches:
             self.check()
-            r = rules[index]
+            r = rules[index].for_items(b)
             label = r.label
             desc = f"{label}  ·  {r.layout}  /  {count(b)} 张，{len(set(x.order for x in b))} 单"
             log(desc)
@@ -343,11 +390,12 @@ class Worker(QThread):
             self.erp.prepare(r, b, rows)
             if (
                 now.date() != datetime.now().date()
+                or (r.morning and shift_action(now) == "morning" and shift_action(datetime.now()) != "morning")
                 or self.pause.is_set()
                 or self.stop.is_set()
             ):
                 raise InterruptedError("计划失效，请重新运行")
-            job = self.store.record(r, b)
+            job = self.store.record(r, b, factory=self.factory_id)
             no = self.erp.submit(b, key)
             self.store.finish(job, no)
             log("已核实批次 " + no)
