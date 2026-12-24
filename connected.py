@@ -125,6 +125,19 @@ class ConnectedERP:
         return lookup
 
     def query(self, r, api_rows=None):
+        try:
+            return self._query(r, api_rows)
+        except ValueError as ex:
+            if str(ex) not in ("订单列表发生变化", "查询结果已变化"):
+                raise
+            self.check()
+            self.ensure_scope()
+            self.report(f"{ex}，清除补查缓存，重新搜索{r.reason}{r.finished_kind}并核对整单")
+            self.partner_cache.clear()
+            self.counts = None
+            return self._query(r, api_rows)
+
+    def _query(self, r, api_rows=None):
         if not hasattr(self, "partner_cache"):
             self.partner_cache = {}
         self.stage = "内置方果 · 查询" + r.reason

@@ -150,6 +150,7 @@ async function fangguoPage(cmd) {
           const k=Number(d.序号);
           if(!Number.isInteger(k)||k<1||k>n)continue;
           if(!d.条码||!d.订单号)continue;
+          if(cmd.rule && (!d.审核状态 || !d.挂起状态))continue;
           if(cmd.rule?.materials&&!d.材质 || cmd.rule?.colors&&!d.颜色)continue;
           if(map.has(k)&&JSON.stringify(map.get(k))!==JSON.stringify(d))fail("订单列表发生变化");
           if(visit)await visit(d,el);
@@ -198,12 +199,13 @@ async function fangguoPage(cmd) {
           const box=el.querySelector("input[type=checkbox]");
           if(!box)fail("无法核对勾选状态");
           if(!box.checked)continue;
-          click(el.querySelector("label.el-checkbox"));
+          if(box.disabled)fail("条码 "+d.条码+" 的勾选框不可用");
+          click(box);
           await sleep(60);
         }
         if(selected()===0)return {released:true};
         const y=root.scrollTop;
-        root.scrollTop+=Math.max(40,root.clientHeight*(pass===0 ? 0.52 : 0.31));
+        root.scrollTop+=(pass===0?1:-1)*Math.max(40,root.clientHeight*(pass===0 ? 0.52 : 0.31));
         if(root.scrollTop===y){await sleep(300);if(selected()===0)return {released:true};break}
       }
     }
@@ -361,7 +363,8 @@ async function fangguoPage(cmd) {
       if(!box)fail("无法核对勾选状态");
       if(pick && expected.has(d.条码) && !checked.has(d.条码)){
         if(box.checked)fail("已有勾选，请核实");
-        click(el.querySelector("label.el-checkbox"));
+        if(box.disabled)fail("条码 "+d.条码+" 的勾选框不可用");
+        click(box);
         await sleep(55);
       }
       if(box.checked!==expected.has(d.条码))fail("已选条码不一致");
