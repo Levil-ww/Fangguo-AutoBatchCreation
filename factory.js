@@ -100,7 +100,7 @@ async function fangguoPage(cmd) {
   }
   const list=()=>one(all(".order-review-table-wrap .vue-recycle-scroller"),"订单列表未就绪");
   const heads=e=>all(".virtual-table-row-th .virtual-table-row-td",e).map(text);
-  const columns=["序号","推送时间","订单号","条码","材质","颜色","型号","单多","总件数","审核状态","挂起状态","商品类型","生产数量","实际生产张数","承诺发货时间","最晚发货时间","发货截止时间","发货状态"];
+  const columns=["序号","推送时间","订单号","条码","材质","颜色","型号","商品编码","单多","总件数","审核状态","挂起状态","商品类型","生产数量","实际生产张数","承诺发货时间","最晚发货时间","发货截止时间","发货状态"];
   function visibleRows(){
     const root=list(),h=heads(root);
     for(const k of ["序号","推送时间","订单号","条码","材质","颜色","审核状态","挂起状态"])if(!h.includes(k))fail("缺少列："+k);
@@ -110,7 +110,26 @@ async function fangguoPage(cmd) {
       return {el,d};
     });
   }
+  async function expandPage(){
+    const size=all(".el-pagination__sizes .el-select")[0];
+    const n=total();
+    if(!size || !n)return;
+    const capacity=e=>Number((text(e)||e.querySelector("input")?.value||"").match(/\d+/)?.[0]);
+    if(!capacity(size)||capacity(size)>=n)return;
+    click(size.querySelector(".el-select__wrapper")||size);
+    await wait(()=>all(".el-select-dropdown__item").length,"无法读取每页条数");
+    const opts=all(".el-select-dropdown__item").filter(e=>/条.*页/.test(text(e))&&capacity(e)>=n);
+    if(!opts.length){
+      click(size.querySelector(".el-select__wrapper")||size);
+      fail("共 "+n+" 条，超过可选每页条数，未使用不完整列表");
+    }
+    click(opts.sort((a,b)=>capacity(a)-capacity(b))[0]);
+    await sleep(800);
+    await wait(()=>capacity(size)>=n&&!busy(),"每页条数切换未生效");
+    guard();
+  }
   async function read(){
+    await expandPage();
     try{return await snapshot()}catch(e){
       if(!/查询结果已变化|订单列表发生变化|订单字段不完整/.test(e.message))throw e;
       await sleep(800);
@@ -192,9 +211,21 @@ async function fangguoPage(cmd) {
   }
   async function query(){
     if(selected()!==0)fail("请先取消页面上的订单勾选");
-    const mat=material(),col=color();
-    mat.dataset.fgMaterial="1";col.dataset.fgColor="1";
-    await clear(col);await clear(mat);
+    const morningProduction=cmd.rule.morning && cmd.rule.reason==="单件";
+    const mat=material(),col=morningProduction || cmd.op==="options" ? color() : null;
+    mat.dataset.fgMaterial="1";
+    // 只撤销程序上次添加的早班标准筛选，保留人工选择。
+    const previous=document.querySelector('[data-fg-auto-standard="1"]');
+    if(previous){
+      const tags=all(".el-tag",previous);
+      if(!col && tags.length===1 && text(tags[0])==="标准")await clear(previous);
+      delete previous.dataset.fgAutoStandard;
+    }
+    if(col){
+      col.dataset.fgColor="1";
+      await clear(col);
+    }
+    await clear(mat);
     if(cmd.rule.node || cmd.rule.morning){
       const selectors=all(".el-select");
       const single=selectors.find(e=>e.dataset.fgKind||text(e)==="单/多件"||e.querySelector('input[placeholder="单/多件"]'))
@@ -254,11 +285,13 @@ async function fangguoPage(cmd) {
     }
     const catalog={materials:[],colors:[]};
     for(const [field,box,values] of [["材质",mat,cmd.rule.materials],["颜色",col,cmd.rule.colors]]){
+      if(!box)continue;
       if(!values && (cmd.rule.node || (cmd.rule.morning && cmd.rule.reason==="成品")))continue;
       if(total()===0){
         await sleep(400);
         if(total()===0)return {rows:[],note:"搜索结果为零"};
       }
+      if(field==="颜色" && morningProduction)box.dataset.fgAutoStandard="1";
       const {matched,options}=await choose(box,values.split(","),field==="材质");
       catalog[field==="材质"?"materials":"colors"]=options;
       if(!matched.length){
@@ -269,6 +302,55 @@ async function fangguoPage(cmd) {
       await search();
     }
     return {catalog,rows:await read()};
+  }
+  const layoutLabel=()=>one(all("label").filter(e=>/^排版方案/.test(text(e))),"排版方案不明确");
+  const layoutName=e=>text(e).replace(/\s/g,"").replace(/^排版方案[:：]?/,"").replace(/^UV[:：]/i,"");
+  const layoutArea=label=>label.querySelector(".el-dropdown,.el-select,[aria-haspopup]")||
+    label.parentElement.querySelector("button") ? label : label.parentElement;
+  const layoutMatches=label=>{
+    const area=layoutArea(label);
+    return [label,area,...all(".el-dropdown,.el-dropdown-link,.el-select__selected-item,[aria-haspopup],span",area)]
+      .some(e=>layoutName(e)===cmd.layout) ||
+      all("input:not([type=checkbox])",area).some(e=>e.value===cmd.layout);
+  };
+  async function chooseLayout(){
+    const label=layoutLabel();
+    if(!label.querySelector("input")?.checked){
+      click(label);
+      await wait(()=>layoutLabel().querySelector("input")?.checked,"排版方案未启用");
+      await sleep(250);
+    }
+    if(layoutMatches(layoutLabel()))return;
+    const current=layoutLabel(),area=layoutArea(current);
+    const selector=".el-select__wrapper,.el-dropdown-link,[aria-haspopup=menu],.el-tooltip__trigger,.el-dropdown,.el-select input,.el-icon-arrow-down,.el-icon";
+    const triggers=[...new Set([...all(selector,current),...all(selector,area)])]
+      .filter(e=>!e.closest("button") && !e.closest("label")?.innerText.includes("菲林"));
+    if(!triggers.length)fail("找不到排版方案下拉按钮，目标："+cmd.layout);
+    const menu=".el-popper,.el-dropdown-menu,.el-select-dropdown,[role=menu],[role=listbox],.el-popover";
+    const options=()=>all(".el-dropdown-menu__item,.el-select-dropdown__item,[role=menuitem],[role=option],li,"+
+      menu.split(",").map(q=>q+" :is(span,div,a)").join(","))
+      .filter(e=>!e.closest("button,.virtual-table-row-tr") && layoutName(e)===cmd.layout);
+    for(const trigger of triggers.slice(0,5)){
+      if(!trigger.isConnected)continue;
+      trigger.dispatchEvent(new MouseEvent("mouseover",{bubbles:true}));
+      trigger.dispatchEvent(new MouseEvent("mouseenter"));
+      await sleep(420);
+      if(!options().length && trigger.getAttribute("aria-expanded")!=="true"){
+        click(trigger);
+        await sleep(550);
+      }
+      const visible=options();
+      const targets=visible.filter(e=>!visible.some(x=>x!==e&&e.contains(x)));
+      if(targets.length>1)fail("排版方案候选重复："+cmd.layout);
+      if(targets.length){
+        click(targets[0]);
+        await wait(()=>layoutMatches(layoutLabel()),"排版方案未切换到"+cmd.layout);
+        await wait(()=>layoutLabel().querySelector("input")?.checked,"排版方案已取消勾选");
+        return;
+      }
+    }
+    const names=all(menu).map(e=>text(e).slice(0,80)).join("、");
+    fail("无法选择排版方案："+cmd.layout+"，可见菜单："+(names||"未展开"));
   }
   async function verifySelection(pick=false){
     guard();
@@ -288,7 +370,7 @@ async function fangguoPage(cmd) {
     guard();
     if(selected()!==expected.size||checked.size!==expected.size)fail("已选条码不一致");
     const layout=one(all("label").filter(e=>/^排版方案/.test(text(e))),"排版方案不明确");
-    if(!layout.querySelector("input")?.checked||!text(layout.parentElement).includes(cmd.layout))fail("排版方案不一致");
+    if(!layout.querySelector("input")?.checked||!layoutMatches(layout))fail("排版方案不一致");
   }
   try{
     if(cmd.op==="status")return info();
@@ -296,14 +378,7 @@ async function fangguoPage(cmd) {
     if(cmd.op==="query"||cmd.op==="options")return await query();
     if(cmd.op==="prepare"){
       if(selected()!==0)fail("已有勾选，请核实");
-      const label=one(all("label").filter(e=>/^排版方案/.test(text(e))),"无法确认排版方案");
-      if(!label.querySelector("input")?.checked)click(label);
-      if(!text(label.parentElement).includes(cmd.layout)){
-        const trigger=label.parentElement.querySelector(".el-dropdown,.el-tooltip__trigger");
-        click(trigger);
-        click(await wait(()=>all(".el-dropdown-menu__item,li,span").find(e=>text(e)===cmd.layout),"无法选择排版方案"));
-        await sleep(250);
-      }
+      await chooseLayout();
       await verifySelection(true);return {ready:true};
     }
     if(cmd.op==="release"){

@@ -35,7 +35,7 @@ def finished_display(rule, found, planned=None, blocked=(), now=None, merged=(),
             elif not x.ok and not (x.partial and x.order in merged):
                 reason = x.exclusion or "状态未通过"
             elif held_model(x, now):
-                reason = "型号暂缓"
+                reason = "裁剪有图，10:30 起可参与"
             else:
                 reason = "本轮未选择或同单暂缓" if manual else "同单暂缓或等待成批"
             reasons.append(f"条码 {x.code} · {reason}")
@@ -251,7 +251,7 @@ class Worker(QThread):
             self.simulated = set()
         blocked = self.store.blocked()
         if action in ("node", "run") and not mode:
-            blocked.update(getattr(self, "simulated", set()))
+            blocked.update(self.simulated)
         live = action != "demo"
         if live and mode and self.store.pending():
             raise ValueError("有待核实批次，请先到记录页处理")
@@ -259,6 +259,7 @@ class Worker(QThread):
             raise ValueError("当前版本正式提交需工厂 API Key 核对整单及异常状态")
         period = None
         failed = 0
+        model_details = {}
         production = []
         excluded_orders = []
         merged = set()
@@ -280,10 +281,11 @@ class Worker(QThread):
             results, notices = {}, {}
             rules = [x for x in rules if x.enabled]
             for i, r in enumerate(rules):
-                if action == "morning" and r.finished_kind == "单件":
+                if action == "morning" and mode and r.finished_kind == "单件":
                     production, _, excluded_orders = plan(
                         items, rules, now, urgent, blocked, period
                     )
+                    self.show_morning_plan(production, rules, results)
                     self.process_batches(production, rules, mode, key, now, period, live)
                     self.check()
                     items = []
@@ -337,7 +339,7 @@ class Worker(QThread):
                 held = sum(held_model(x, now) for x in found)
                 excluded = sum(not x.ok for x in found)
                 if held:
-                    log(f"10:30 前暂缓 {held} 张裁剪有图或型号缺失的明细，关联整单暂缓")
+                    log(f"10:30 前仅暂缓裁剪有图 {held} 张，同单其他条码继续核对")
                 status = (
                     "无匹配订单"
                     if not found
@@ -356,8 +358,10 @@ class Worker(QThread):
                         details.append(note)
                     detail = f"通过 {len(found)-excluded} 张，排除 {excluded} 张。" + "；".join(details)
                 if held:
-                    status = f"型号暂缓 {held} 张"
-                    detail += " 10:30 前排除裁剪有图或缺少型号的订单。"
+                    status = f"裁剪有图暂缓 {held} 张"
+                    detail += " 10:30 起可参与，裁剪有图条码：" + "、".join(
+                        x.code for x in found if held_model(x, now))
+                    model_details[i] = (self.erp.counts, status, detail)
                 if partial:
                     status = f"整单未齐（暂缓） {partial} 单"
                     notices[i] = (self.erp.counts, gaps, detail)
@@ -439,6 +443,22 @@ class Worker(QThread):
                     "仅用于演示",
                 )
         self.check()
+        if action in ("node", "run") and not mode:
+            # 已模拟的同单条码仍用于件数核对，但不阻塞 10:30 后的剩余条码。
+            items = [x for x in items if x.code not in self.simulated]
+        if model_details:
+            eligible, _, _ = plan(items, [replace(r, minimum=1) for r in rules],
+                                  now, urgent, blocked, period, merged=merged)
+            for i, (counts, status, detail) in model_details.items():
+                if rules[i].grouped_finished:
+                    continue
+                ready = sum(count(b) for j, b in eligible if j == i)
+                if i in notices:
+                    missing = sum(order not in merged for order in notices[i][1])
+                    if missing:
+                        status += f" · 未齐 {missing} 单"
+                    detail += "；" + "；".join(extra[i])
+                self.result.emit(i, counts, f"可参与 {ready} 张 · {status}", detail)
         limits = None
         if choose and action == "run":
             rules = [replace(r, minimum=1) for r in rules]
@@ -481,9 +501,10 @@ class Worker(QThread):
                         rule, results[i], [b for j, b in batches if j == i],
                         blocked, now, merged, limits is not None))
         if action == "morning":
+            self.show_morning_plan(remaining, rules, results)
             batches = production + remaining
             skipped.extend(excluded_orders)
-            sizes = ["、".join(str(count(b)) for j, b in batches if j == i) or "无"
+            sizes = ["、".join(str(count(b)) for j, b in batches if j == i) or ("无" if i in results else "查询异常")
                      for i in range(len(rules))]
             split = "   ".join(f"{name} {size}" for name, size in zip(
                 ("吸水皮革", rules[1].materials, "成品单件", "成品多件"), sizes))
@@ -512,47 +533,80 @@ class Worker(QThread):
             log(f"本轮跳过 {failed} 条规则，本次预览仅含已核对的订单。")
         log("本轮已完成" if mode else "预览完成，未提交审核")
 
+    def show_morning_plan(self, batches, rules, results):
+        self.morning_rows = {}
+        for i, rule in enumerate(rules):
+            parts = [b for j, b in batches if j == i]
+            if not parts:
+                continue
+            rows = []
+            total = len(results[i])
+            for n, batch in enumerate(parts, 1):
+                name = rule.for_items(batch).label
+                counts = (len({x.order for x in batch}), len(batch))
+                rows.append((f"{name} · 第{n}/{len(parts)}批", counts, "已计划",
+                             f"查询 {total} 张，计划 {sum(map(len, parts))} 张，本批 {len(batch)} 张"))
+                self.morning_rows[id(batch)] = (i, n-1, rows)
+            self.finished_rows.emit(i, rows.copy())
+
+    def morning_status(self, batch, status, detail=""):
+        i, n, rows = self.morning_rows[id(batch)]
+        name, counts, _, note = rows[n]
+        rows[n] = (name, counts, status, note + detail)
+        self.finished_rows.emit(i, rows.copy())
+
     def process_batches(self, batches, rules, mode, key, now, period, live):
-        log = self.message.emit
         for index, b in batches:
             self.check()
-            r = rules[index].for_items(b)
-            label = r.label
-            desc = f"{label}  ·  {r.layout}  /  {count(b)} 张，{len(set(x.order for x in b))} 单"
-            log(desc)
-            if mode == 0:
-                if live:
-                    # 模拟也走完整勾选与排版，但绝不调用 submit（页面层另有 allowSubmit 硬闸）。
-                    self.erp.prepare(r, b, None)
-                    log("模拟已勾选条码并设置排版，未提交审核")
-                self.store.record(r, b, "模拟" if live else "演示")
-                if live:
-                    self.erp.release(b)
-                if r.node or r.morning:
-                    self.simulated.update(x.code for x in b)
+            if not rules[index].morning:
+                self.process_one(index, b, rules, mode, key, now, period, live)
                 continue
-            if mode == 1:
-                self.reply.clear()
-                self.ask.emit(
-                    desc
-                    + "\n\n"
-                    + "\n".join(f"{x.order}  /  {x.code}  /  {x.qty} 张" for x in b)
-                )
-                while not self.reply.wait(0.2):
-                    self.check()
-                if not self.accept:
-                    raise InterruptedError("取消本轮提交")
-            self.check()
-            rows = api.fetch(key, now, self.check, period=period)
-            self.erp.prepare(r, b, rows)
-            if (
-                now.date() != datetime.now().date()
-                or (r.morning and shift_action(now) == "morning" and shift_action(datetime.now()) != "morning")
-                or self.pause.is_set()
-                or self.stop.is_set()
-            ):
-                raise InterruptedError("计划失效，请重新运行")
-            job = self.store.record(r, b, factory=self.factory_id)
-            no = self.erp.submit(b, key)
-            self.store.finish(job, no)
-            log("已核实批次 " + no)
+            try:
+                self.process_one(index, b, rules, mode, key, now, period, live)
+            except Exception as ex:
+                self.morning_status(b, "模拟异常" if not mode else "执行异常", " · " + str(ex))
+                raise
+            self.morning_status(b, "已模拟" if not mode else "已核实")
+
+    def process_one(self, index, b, rules, mode, key, now, period, live):
+        log = self.message.emit
+        r = rules[index].for_items(b)
+        label = r.label
+        desc = f"{label}  ·  {r.layout}  /  {count(b)} 张，{len(set(x.order for x in b))} 单"
+        log(desc)
+        if mode == 0:
+            if live:
+                # 模拟也走完整勾选与排版，但绝不调用 submit（页面层另有 allowSubmit 硬闸）。
+                self.erp.prepare(r, b, None)
+                log("模拟已勾选条码并设置排版，未提交审核")
+            self.store.record(r, b, "模拟" if live else "演示")
+            if live:
+                self.erp.release(b)
+            if r.node or r.morning:
+                self.simulated.update(x.code for x in b)
+            return
+        if mode == 1:
+            self.reply.clear()
+            self.ask.emit(
+                desc
+                + "\n\n"
+                + "\n".join(f"{x.order}  /  {x.code}  /  {x.qty} 张" for x in b)
+            )
+            while not self.reply.wait(0.2):
+                self.check()
+            if not self.accept:
+                raise InterruptedError("取消本轮提交")
+        self.check()
+        rows = api.fetch(key, now, self.check, period=period)
+        self.erp.prepare(r, b, rows)
+        if (
+            now.date() != datetime.now().date()
+            or (r.morning and shift_action(now) == "morning" and shift_action(datetime.now()) != "morning")
+            or self.pause.is_set()
+            or self.stop.is_set()
+        ):
+            raise InterruptedError("计划失效，请重新运行")
+        job = self.store.record(r, b, factory=self.factory_id)
+        no = self.erp.submit(b, key)
+        self.store.finish(job, no)
+        log("已核实批次 " + no)

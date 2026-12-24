@@ -91,8 +91,14 @@ class ConnectedERP:
         """补查另一类明细：生产规则补成品，成品规则补多件和单件，让整单在补查阶段凑齐。"""
         if not incomplete_orders(data):
             return {}
+        # 同一订单中，10:30 前已核实的非裁剪条码也计入整单件数。
+        prior = getattr(self, "verified_parts", {}).get(r.reason, {})
+        visible = {d["条码"].strip() for d in data}
+        merged = {order: {code: n for code, n in prior[order].items() if code not in visible}
+                  for order in incomplete_orders(data) if order in prior}
+        if not incomplete_orders(data, merged):
+            return merged
         reasons = ("多件", "单件") if r.reason == "成品" else ("成品",)
-        merged = {}
         for reason in reasons:
             for order, part in self.partner_rows(reason).items():
                 merged.setdefault(order, {}).update(part)
@@ -108,7 +114,7 @@ class ConnectedERP:
         reply = self.call("query", rule=asdict(other))
         self.check()
         self.ensure_scope()
-        lookup = getattr(self, "verified_parts", {}).get(reason, {})
+        lookup = {k: v.copy() for k, v in getattr(self, "verified_parts", {}).get(reason, {}).items()}
         for d in reply["rows"]:
             if (d.get("挂起状态") != reason or d.get("审核状态") != "未审核"
                 or d.get("商品类型") != ("成品" if reason == "成品" else "半成品")
@@ -165,7 +171,7 @@ class ConnectedERP:
         self.partial = len(self.gaps)
         matched = incomplete_orders(data) - set(self.gaps)
         for order in matched:
-            self.report(f"订单 {order} · 生产和成品分别分批 · 另一类条码 " + "、".join(partners[order]))
+            self.report(f"订单 {order} · 整单核对通过 · 补查条码 " + "、".join(partners[order]))
         for order, need in self.gaps.items():
             self.report(f"订单 {order} · 整单未齐（暂缓）· 还差 {need} 张")
         if any(

@@ -10,6 +10,14 @@ def date(s):
     return datetime.strptime(re.sub(r"\s", "", s), "%Y-%m-%d%H:%M:%S")
 
 
+def model_from_row(row):
+    model = (row.get("型号") or "").strip()
+    if model not in ("", "-"):
+        return model
+    parts = (row.get("商品编码") or "").split("-", 3)
+    return parts[2].strip() if len(parts) == 4 and parts[1] in ("定制", "标准") else ""
+
+
 def parse(rows, reason, api_rows=None, partners=None):
     result = []
     seen = {}
@@ -70,7 +78,7 @@ def parse(rows, reason, api_rows=None, partners=None):
                 date(deadline) if deadline and deadline != "-" else None,
                 not issues,
                 d.get("单多", "") if reason == "成品" else "",
-                d.get("型号", ""),
+                model_from_row(d),
                 "，".join(issues),
                 int(d["总件数"]) if d.get("总件数") else None,
                 partial,

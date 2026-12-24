@@ -34,10 +34,10 @@ class Rule:
     @property
     def label(self):
         if self.grouped_finished:
-            return "成品 · " + (self.batch_materials or "按材质分组 · 不限单多和颜色")
+            return "成品 · " + (self.batch_materials or "按材质分组")
         if (self.morning or self.node) and self.reason == "成品":
-            return f"成品 · {self.finished_kind or '不限单多'} · 不限材质和颜色"
-        return " · ".join((self.reason, self.materials, self.colors or "不限颜色"))
+            return " · ".join(filter(None, ("成品", self.finished_kind)))
+        return " · ".join(filter(None, (self.reason, self.materials, self.colors if self.morning else "")))
 
     @property
     def layout(self):
@@ -122,9 +122,30 @@ def cross_rule_ready(items, results):
 
 
 def held_model(x, now):
-    return (now.hour, now.minute) < (10, 30) and (
-        not x.model.strip(" -") or "裁剪有图" in x.model
-    )
+    return (now.hour, now.minute) < (10, 30) and x.model.strip() == "裁剪有图"
+
+
+MIXED_MATERIALS = ("镜面皮革", "镜面皮革卷材", "pu防水")
+
+
+def upgrade_mixed_rules(rules):
+    """按单多件分别合并独立的小量材质规则，保留停用项和其他组合。"""
+    result = list(rules)
+    for kind in ("单件", "多件"):
+        selected = [r for r in result if r.reason == kind and r.enabled
+                    and set(r.materials.split(",")) <= set(MIXED_MATERIALS)]
+        if not selected:
+            continue
+        reserved = {m for r in result if r.reason == kind and r not in selected
+                    for m in r.materials.split(",")}
+        names = [m for m in MIXED_MATERIALS if m not in reserved]
+        if not names:
+            continue
+        mixed = replace(selected[0], materials=",".join(names), minimum=1)
+        index = result.index(selected[0])
+        result = [r for r in result if r not in selected]
+        result.insert(index, mixed)
+    return result
 
 
 def followup_rules(rules):
@@ -206,7 +227,6 @@ def plan(items, rules, now, urgent=60, blocked=(), period=None, limits=None, mer
     for (key, _), g in groups.items():
         if any(
             (not x.ok and not (x.partial and x.order in merged))
-            or held_model(x, now)
             or (
                 not period[0] <= x.pushed <= period[1]
                 if period
@@ -216,6 +236,10 @@ def plan(items, rules, now, urgent=60, blocked=(), period=None, limits=None, mer
             for x in g
         ):
             skipped.append(key)
+            continue
+        # 整单状态和条码先核对，型号只影响当前条码。
+        g = [x for x in g if not held_model(x, now)]
+        if not g:
             continue
         for n, r in enumerate(rules):
             if r.enabled and all(r.matches(x) for x in g):
@@ -392,7 +416,7 @@ def demo(now):
 NODE_DEFAULTS = [
     ["", "吸水皮革", "单件和多件"],
     ["", "双面格,防辣椒油", "单件和多件"],
-    ["", "pu防水", "单件和多件"],
+    ["", ",".join(MIXED_MATERIALS), "单件和多件"],
     ["", "浴室吸水植绒", "单件和多件"],
     ["", "浴室吸水科技布", "单件和多件"],
     ["", "", "成品"],

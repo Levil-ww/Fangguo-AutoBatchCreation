@@ -86,7 +86,7 @@ def confirm(parent, title, desc):
 class Window(QWidget):
     def __init__(self, root):
         super().__init__()
-        self.setWindowTitle("方果自动建批  ·  工厂端    0.4.8  内置版")
+        self.setWindowTitle("方果自动建批  ·  工厂端    0.4.13  内置版")
         self.resize(1170, 825)
         self.store = Store(root / "jobs.db")
         saved = self.store.get("followup_rules", None)
@@ -94,13 +94,19 @@ class Window(QWidget):
             legacy = self.store.get("rules", None)
             source = ([Rule(**d) for d in legacy] if legacy is not None else
                       [Rule(reason=k, materials=m) for m in ("吸水皮革", "双面格,防辣椒油")
-                       for k in ("单件", "多件")] + [Rule(reason="成品")])
+                       for k in ("单件", "多件")] + [Rule(reason="成品")] +
+                      [Rule(reason=k, materials=",".join(MIXED_MATERIALS), minimum=1)
+                       for k in ("单件", "多件")])
             self.rules = followup_rules(source)
             for r in source:
                 if not r.enabled:
                     self.rules.extend(replace(x, enabled=False) for x in followup_rules([replace(r, enabled=True)]))
         else:
             self.rules = [Rule(**d) for d in saved]
+        if not self.store.get("mixed_materials_v1", False):
+            self.rules = upgrade_mixed_rules(self.rules)
+            self.store.put("followup_rules", list(map(asdict, self.rules)))
+            self.store.put("mixed_materials_v1", True)
         self.node_day = None
         self.ran_nodes = set()
         self.nodes = {}
@@ -761,7 +767,7 @@ class Window(QWidget):
         d = QDialog(self)
         d.setWindowTitle("早班后自动模拟 · 本日有效")
         layout = QVBoxLayout(d)
-        layout.addWidget(QLabel("每行可填多个时间，如 09:30,13:20。留空不运行。成品自动分组，生产不限颜色。"))
+        layout.addWidget(QLabel("每行可填多个时间，如 09:30,13:20。留空不运行。成品自动分组，生产按单多件和材质查询。"))
         grid = QGridLayout()
         layout.addLayout(grid)
         controls = []
@@ -903,7 +909,7 @@ class Window(QWidget):
                 for i in range(self.results.rowCount()):
                     if self.results.item(i, 3).text() in ("待查询", "查询中", "核对中"):
                         self.set_result(i, None, "未完成", "任务提前中止")
-                self.summary.setText("本轮已中止，请查看详细日志。")
+                self.summary.setText("本轮已中止，已计划的批次尚未执行，请查看详细日志。")
             self.stop()
             self.log("本轮已停止，请按上方具体提示处理。")
             QApplication.alert(self)
