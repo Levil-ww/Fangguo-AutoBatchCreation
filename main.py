@@ -109,7 +109,7 @@ class Window(QWidget):
             self.store.put("mixed_materials_v1", True)
         self.node_day = None
         self.ran_nodes = set()
-        self.nodes = {}
+        self.shift_plan = None
         self.auto_pending = False
         self.busy = False
         self.schedule = None
@@ -157,7 +157,9 @@ class Window(QWidget):
         self.worker.display.connect(self.scope_label.setText)
         row(home, self.scope_label, None, button("查看审核页", self.open_factory))
         self.mode = combo(["模拟运行", "半自动 · 逐批确认", "全自动 · 直接提交"])
-        self.trigger = combo(["手动执行", "间隔循环", "每日定时"])
+        self.trigger = combo(["手动执行", "间隔循环", "每日定时", "班次时间表"])
+        self.minimum_orders = spin(self.store.get("morning_orders", 30))
+        self.minimum_orders.valueChanged.connect(self.change_minimum)
         self.interval = spin(self.store.get("interval", 5), 1440)
         self.times = QLineEdit(self.store.get("times", "09:00,12:00,17:00"))
         self.urgent = spin(self.store.get("urgent", 60), 1440)
@@ -171,7 +173,7 @@ class Window(QWidget):
             self.urgent,
             None,
         )
-        row(home, "循环间隔（分钟）", self.interval, "每日时间", self.times)
+        row(home, "循环间隔（分钟）", self.interval, "每日时间", self.times, "早班起建单数", self.minimum_orders)
         self.key = QLineEdit()
         self.key.textChanged.connect(lambda: self.apistate.setText("API · 未测试"))
         self.key.setEchoMode(QLineEdit.Password)
@@ -179,7 +181,7 @@ class Window(QWidget):
         self.boot = button("", self.configure_boot)
         self.boot_label()
         row(home, "当前班次", button("按时间执行", self.morning), self.boot,
-            button("后续节点（模拟）", self.edit_nodes), "08:20 前早班，之后正常建批", None)
+            button("后续节点（模拟）", self.edit_nodes), "08:30 前检测早班，之后按节点运行", None)
         row(home, "官方接口", self.key, button("只读测试", lambda: self.start("test")))
         row(
             home,
@@ -315,7 +317,7 @@ class Window(QWidget):
             if not key or not factory or "已登录" not in self.webstate.text():
                 return QMessageBox.warning(self, "启动自动模拟", "请先登录工厂并填写官方 API Key")
             if not confirm(self, "开启启动自动模拟",
-                           f"工厂 {factory}，将用 Windows 当前用户加密保存 Key。下次起每次打开程序，登录后按网页推单日期自动模拟运行，不再自动真实建批。真实建批请手动执行。"):
+                           f"工厂 {factory}，将用 Windows 当前用户加密保存 Key。下次起每次打开程序，登录后按网页推单日期和时间表自动模拟运行，不再自动真实建批。真实建批请手动执行。"):
                 return
             import win32crypt
             secret = win32crypt.CryptProtectData(key.encode(), "FangguoBatch", None, None, None, 1)
@@ -345,7 +347,13 @@ class Window(QWidget):
             + (f"（绑定工厂 {factory}）" if factory else "")
             + "。真实建批请在运行控制手动执行。"
         )
-        self.start(shift_action(datetime.now()), (0, "", ""))
+        self.arm_nodes((0, "", factory or self.worker.factory_id), custom=True)
+        self.tick()
+
+    def change_minimum(self, value):
+        self.store.put("morning_orders", value)
+        if self.shift_plan and not self.schedule:
+            self.shift_plan.minimum = value
 
     def reset_results(self, label, rules=None):
         self.caption.setText(label)
@@ -729,11 +737,18 @@ class Window(QWidget):
             re.fullmatch(r"([01]\d|2[0-3]):[0-5]\d", v) for v in points
         ):
             return QMessageBox.warning(self, "时间无效", "请使用 09:00,17:00 格式")
+        if trigger == 3 and (not self.worker.factory_id or "已登录" not in self.webstate.text()
+                             or (self.mode.currentIndex() and not self.key.text().strip())):
+            return QMessageBox.warning(self, "班次时间表", "请先登录工厂，真实提交需填写 API Key")
+        detail = (f"\n早班满 {self.minimum_orders.value()} 单触发一次，08:30 截止。"
+                  "\n09:00 仅 PU 组，10:30、11:30、15:00 正常，13:00、16:00–16:10 正常加 PU 组。"
+                  "\nPU 组固定查询 pu防水、镜面皮革、镜面皮革卷材。仅今日有效。"
+                  if trigger == 3 else "")
         if self.mode.currentIndex() and not confirm(
             self,
             "开启真实操作",
             self.scope_label.text()
-            + "\n将按当前网页日期真实审核并建批，请核对工厂、日期和规则。",
+            + "\n将按当前网页日期真实审核并建批，请核对工厂、日期和规则。" + detail,
         ):
             return
         for k, v in [
@@ -743,7 +758,12 @@ class Window(QWidget):
         ]:
             self.store.put(k, v)
         if trigger:
+            self.auto_pending = False
+            self.shift_plan = None
+            self.worker.pause.clear()
             self.schedule = (trigger, points)
+            if trigger == 3:
+                self.arm_nodes((self.mode.currentIndex(), self.key.text().strip(), self.worker.factory_id))
             self.last = ""
             self.next = datetime.now()
             self.state.setText("调度中")
@@ -752,6 +772,7 @@ class Window(QWidget):
                 self.mode,
                 self.key,
                 self.trigger,
+                self.minimum_orders,
                 self.interval,
                 self.urgent,
                 self.times,
@@ -795,35 +816,51 @@ class Window(QWidget):
             except ValueError as ex:
                 return QMessageBox.warning(d, "节点配置", str(ex))
             self.store.put("nodes", entries)
-            if self.node_day == datetime.now().date():
-                self.arm_nodes()
+            if self.shift_plan:
+                self.arm_nodes(self.shift_plan.boot, custom=True)
             d.accept()
 
-        layout.addWidget(QLabel("早班完成后自动模拟后续节点。单件和多件各自成批，成品按材质分组建批。"))
+        layout.addWidget(QLabel("自定义时间仅覆盖启动模拟。全部留空恢复班次时间表。"))
         row(layout, button("新增一行", lambda: add(["", "", "单件"])), None,
             button("保存节点", save, True))
         d.exec()
 
-    def arm_nodes(self):
+    def arm_nodes(self, boot, custom=False):
         now = datetime.now()
-        self.node_day = now.date()
-        self.nodes = {t: rules for t, rules in node_schedule(self.store.get("nodes", [])).items()
-                      if t >= max("08:20", now.strftime("%H:%M")) and t not in self.ran_nodes}
-        self.log("今日待模拟节点 · " + ("、".join(sorted(self.nodes)) or "无"))
+        if self.node_day != now.date():
+            self.node_day = now.date()
+            self.ran_nodes.clear()
+        points = node_schedule(self.store.get("nodes", [])) if custom else {}
+        plan = ShiftPlan(now, points or shift_schedule(self.rules), boot, self.minimum_orders.value())
+        if (boot[0], "早班") in self.ran_nodes:
+            plan.probe = None
+        for mode, point in self.ran_nodes:
+            if mode == boot[0]:
+                plan.points.pop(point, None)
+        self.shift_plan = plan
+        self.log("今日待执行 · " + ("早班检测 " if plan.probe else "")
+                 + ("、".join(sorted(plan.points)) or "无后续节点"))
 
     def tick(self):
-        if not self.busy and not self.schedule and self.nodes and not self.worker.pause.is_set():
-            now = datetime.now()
-            if self.node_day != now.date():
-                self.nodes.clear()
-                return
-            point = min(self.nodes)
-            if point <= now.strftime("%H:%M"):
-                self.ran_nodes.add(point)
-                self.log("节点模拟 · " + point)
-                self.start("node", (0, "", self.node_factory), self.nodes.pop(point))
-                return
-        if self.busy or not self.schedule or self.worker.pause.is_set():
+        if self.busy or self.worker.pause.is_set():
+            return
+        plan = self.shift_plan
+        if plan:
+            due = plan.take(datetime.now())
+            if due:
+                point, rules = due
+                mode = plan.boot[0]
+                self.ran_nodes.add((mode, point))
+                self.log("班次时间表 · " + point)
+                action = "morning" if point == "早班" else ("run" if mode else "node")
+                self.start(action, plan.boot, rules)
+            elif not plan.points and not plan.probe:
+                self.shift_plan = None
+                if self.schedule:
+                    self.stop()
+                    self.state.setText("今日调度结束")
+            return
+        if not self.schedule:
             return
         kind, points = self.schedule
         now = datetime.now()
@@ -834,17 +871,15 @@ class Window(QWidget):
             self.start("run")
 
     def start(self, action, boot=None, node_rules=None):
-        if self.busy or (self.schedule and action != "run"):
+        if self.busy or (self.schedule and action != "run" and boot is None):
             return
         self.auto_pending = False
-        if action in ("morning", "run"):
+        if boot is None and action in ("morning", "run"):
             action = shift_action(datetime.now())
         self.action = action
-        self.arm_after = action == "morning" or (action == "run" and boot is not None)
-        if self.arm_after:
-            if self.node_day != datetime.now().date():
-                self.ran_nodes = set()
-            self.nodes.clear()
+        self.probing = action == "morning" and boot is not None
+        if action == "morning" and not self.probing and self.shift_plan:
+            self.shift_plan.probe = None
         rules = node_rules or (morning_rules() if action == "morning" else followup_rules(self.rules))
         mode, key, factory = boot or (self.mode.currentIndex(), self.key.text().strip(), None)
         if action in ("run", "demo", "morning", "node"):
@@ -866,11 +901,12 @@ class Window(QWidget):
                 action,
                 rules, mode, key, self.urgent.value(), factory,
                 action == "run" and not self.schedule and boot is None,
+                self.shift_plan.minimum if self.probing else 0,
             )
         )
 
     def pause(self):
-        if not (self.busy or self.schedule or self.nodes):
+        if not (self.busy or self.schedule or self.shift_plan):
             return
         if self.worker.pause.is_set():
             self.worker.pause.clear()
@@ -881,8 +917,7 @@ class Window(QWidget):
 
     def stop(self):
         self.auto_pending = False
-        self.nodes.clear()
-        self.node_day = None
+        self.shift_plan = None
         self.schedule = None
         self.worker.stop.set()
         self.worker.pause.clear()
@@ -890,6 +925,7 @@ class Window(QWidget):
             self.mode,
             self.key,
             self.trigger,
+            self.minimum_orders,
             self.interval,
             self.urgent,
             self.times,
@@ -901,9 +937,9 @@ class Window(QWidget):
         if self.browser:
             self.browser.setEnabled(True)
         self.busy = False
-        if success and self.arm_after:
-            self.node_factory = self.worker.factory_id
-            self.arm_nodes()
+        if success and self.probing and self.shift_plan and self.worker.waiting_morning:
+            self.ran_nodes.discard((self.shift_plan.boot[0], "早班"))
+            self.shift_plan.probe = datetime.now() + timedelta(minutes=1)
         if not success:
             if self.action in ("run", "demo", "morning", "node"):
                 for i in range(self.results.rowCount()):

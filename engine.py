@@ -170,8 +170,59 @@ def followup_rules(rules):
     return result
 
 
+MORNING_END = "08:30"
+
+
 def shift_action(now):
-    return "morning" if (now.hour, now.minute) < (8, 20) else "run"
+    return "morning" if now.strftime("%H:%M") < MORNING_END else "run"
+
+
+def shift_schedule(rules):
+    normal = []
+    for rule in followup_rules(rules):
+        if rule.grouped_finished:
+            normal.append(rule)
+            continue
+        names = [m for m in rule.materials.split(",") if m not in MIXED_MATERIALS]
+        if names:
+            normal.append(replace(rule, materials=",".join(names)))
+    mixed = [Rule(reason=k, materials=",".join(MIXED_MATERIALS), colors="",
+                  minimum=1, node=True) for k in ("单件", "多件")]
+    return {"09:00": mixed, "10:30": normal, "11:30": normal,
+            "13:00": normal + mixed, "15:00": normal, "16:00": normal + mixed}
+
+
+class ShiftPlan:
+    def __init__(self, now, points, boot, minimum):
+        self.day = now.date()
+        self.boot = boot
+        self.minimum = minimum
+        self.probe = now if shift_action(now) == "morning" else None
+        self.points = {t: rules for t, rules in points.items()
+                       if rules and t >= MORNING_END and self.end(t) >= now.strftime("%H:%M")}
+
+    @staticmethod
+    def end(point):
+        return "16:10" if point == "16:00" else point
+
+    def take(self, now):
+        if now.date() != self.day:
+            self.points.clear()
+            self.probe = None
+            return
+        if self.probe:
+            if shift_action(now) == "run":
+                self.probe = None
+            elif now >= self.probe:
+                self.probe = None
+                return "早班", morning_rules()
+        current = now.strftime("%H:%M")
+        for point in sorted(self.points):
+            if point > current:
+                break
+            rules = self.points.pop(point)
+            if current <= self.end(point):
+                return point, rules
 
 
 def morning_rules():

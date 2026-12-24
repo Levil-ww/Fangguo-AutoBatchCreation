@@ -5,6 +5,10 @@ from connected import ConnectedERP, ConnectionLost
 import api
 
 
+class MorningEnded(Exception):
+    """早班正常截止，保留当日后续调度。"""
+
+
 def finished_display(rule, found, planned=None, blocked=(), now=None, merged=(), manual=False):
     groups = {group: [] for group in FINISHED_GROUPS}
     orders = defaultdict(set)
@@ -71,6 +75,7 @@ class Worker(QThread):
         super().__init__()
         self.factory_id = ""
         self.simulated = set()
+        self.automatic_morning = False
         self.root = root
         self.queue = queue.Queue()
         self.stop = threading.Event()
@@ -178,7 +183,11 @@ class Worker(QThread):
                 continue
             try:
                 self.erp.stage = "启动任务"
-                self.execute(*args)
+                try:
+                    self.execute(*args)
+                except MorningEnded:
+                    self.message.emit("已到早班截止时间，剩余订单等待后续节点")
+                    self.summary.emit("早班截止，未提交剩余批次")
                 self.refresh_session()
                 self.done.emit(True)
             except Exception as ex:
@@ -228,9 +237,12 @@ class Worker(QThread):
                     )
         self.sync_ready.emit(ready, "；".join(notes))
 
-    def execute(self, action, rules, mode, key, urgent, factory=None, choose=False):
+    def execute(self, action, rules, mode, key, urgent, factory=None, choose=False,
+                morning_minimum=0):
         log = self.message.emit
         now = datetime.now()
+        self.waiting_morning = False
+        self.automatic_morning = bool(morning_minimum)
         if action == "login":
             self.erp.login()
             if "已登录" not in self.refresh_session():
@@ -247,7 +259,7 @@ class Worker(QThread):
             return
         if action == "node":
             mode = 0
-        if action == "morning":
+        if action == "morning" and not morning_minimum:
             self.simulated = set()
         blocked = self.store.blocked()
         if action in ("node", "run") and not mode:
@@ -280,7 +292,31 @@ class Worker(QThread):
                 log("接口无可用条码，本轮仅做网页模拟，张数未经接口核对。")
             results, notices = {}, {}
             rules = [x for x in rules if x.enabled]
+            if morning_minimum:
+                if action != "morning" or shift_action(now) != "morning":
+                    return
+                log("检测早班可建批订单")
+                candidates = []
+                for rule in rules:
+                    self.check()
+                    if shift_action(datetime.now()) != "morning":
+                        return
+                    candidates.extend(self.erp.query(rule, rows if rows or mode else None))
+                ready, _, _ = plan(candidates, rules, now, urgent, blocked, period)
+                total = len({x.order for _, batch in ready for x in batch})
+                if shift_action(datetime.now()) != "morning":
+                    return
+                if total < morning_minimum:
+                    self.waiting_morning = True
+                    message = f"早班可建批 {total}/{morning_minimum} 单，截止前每分钟复查"
+                    log(message)
+                    self.summary.emit(message)
+                    return
+                self.simulated.clear()
+                log(f"早班达到 {total} 单，重新核对并分批")
             for i, r in enumerate(rules):
+                if self.automatic_morning and shift_action(datetime.now()) != "morning":
+                    raise MorningEnded
                 if action == "morning" and mode and r.finished_kind == "单件":
                     production, _, excluded_orders = plan(
                         items, rules, now, urgent, blocked, period
@@ -563,6 +599,9 @@ class Worker(QThread):
                 continue
             try:
                 self.process_one(index, b, rules, mode, key, now, period, live)
+            except MorningEnded:
+                self.morning_status(b, "早班截止", "")
+                raise
             except Exception as ex:
                 self.morning_status(b, "模拟异常" if not mode else "执行异常", " · " + str(ex))
                 raise
@@ -570,6 +609,8 @@ class Worker(QThread):
 
     def process_one(self, index, b, rules, mode, key, now, period, live):
         log = self.message.emit
+        if self.automatic_morning and shift_action(datetime.now()) != "morning":
+            raise MorningEnded
         r = rules[index].for_items(b)
         label = r.label
         desc = f"{label}  ·  {r.layout}  /  {count(b)} 张，{len(set(x.order for x in b))} 单"
@@ -599,6 +640,9 @@ class Worker(QThread):
         self.check()
         rows = api.fetch(key, now, self.check, period=period)
         self.erp.prepare(r, b, rows)
+        if self.automatic_morning and shift_action(datetime.now()) != "morning":
+            self.erp.release(b)
+            raise MorningEnded
         if (
             now.date() != datetime.now().date()
             or (r.morning and shift_action(now) == "morning" and shift_action(datetime.now()) != "morning")
