@@ -6,6 +6,14 @@ from order_rows import parse
 from worker import Worker
 
 
+def pieces(material, kind, n, start=0):
+    return [Item(f"{material}{kind}{start+i}", f"{material}{kind}{start+i}", kind, material,
+                 "标准", 1, now) for i in range(n)]
+
+
+now = datetime(2026, 12, 24, 13)
+
+
 class Nodes(TestCase):
     def test_model(self):
         rows = [dict(订单号=order, 条码=str(i), 材质="双面格", 颜色=color,
@@ -83,6 +91,108 @@ class Nodes(TestCase):
                         [["10:30,10:30","双面格","单件"]]]:
             with self.assertRaises(ValueError):
                 node_schedule(entries)
+
+    def test_oil_alone(self):
+        rules = node_schedule([["13:00", "双面格,防辣椒油", "单件和多件"]])["13:00"]
+        items = (pieces("双面格", "单件", 60) + pieces("防辣椒油", "单件", 30)
+                 + pieces("防辣椒油", "多件", 25))
+        batches, waiting, skipped = plan(items, rules, now)
+        self.assertFalse(waiting or skipped)
+        self.assertEqual([(len(b), {x.material for x in b}) for _, b in batches],
+                         [(60, {"双面格"}), (55, {"防辣椒油"})])
+        self.assertEqual(len(rules), 3)
+        self.assertEqual(rules[2].label, "单件和多件 · 防辣椒油")
+
+    def test_oil_keeps_order(self):
+        rules = node_schedule([["13:00", "双面格,防辣椒油", "单件和多件"]])["13:00"]
+        items = (pieces("双面格", "单件", 10) + pieces("防辣椒油", "单件", 50, 100)
+                 + [Item("M", "M1", "单件", "双面格", "标准", 1, now),
+                    Item("M", "M2", "单件", "防辣椒油", "标准", 1, now)])
+        batches, waiting, skipped = plan(items, rules, now)
+        self.assertFalse(waiting or skipped)
+        self.assertEqual([{x.material for x in b} for _, b in batches],
+                         [{"双面格", "防辣椒油"}, {"防辣椒油"}])
+        self.assertEqual([x.code for _, b in batches for x in b if x.order == "M"], ["M1", "M2"])
+
+    def test_oil_below_threshold(self):
+        rules = node_schedule([["13:00", "双面格,防辣椒油", "单件和多件"]])["13:00"]
+        items = (pieces("双面格", "单件", 60) + pieces("防辣椒油", "单件", 30)
+                 + pieces("防辣椒油", "多件", 15))
+        batches, waiting, skipped = plan(items, rules, now)
+        self.assertFalse(waiting or skipped)
+        self.assertEqual(len(rules), 2)
+        self.assertEqual([(len(b), {x.material for x in b}) for _, b in batches],
+                         [(90, {"双面格", "防辣椒油"}), (15, {"防辣椒油"})])
+
+    def test_oil_morning_unchanged(self):
+        rules = morning_rules()
+        items = pieces("双面格", "单件", 60) + pieces("防辣椒油", "单件", 40)
+        batches, _, _ = plan(items, rules, now.replace(hour=8, minute=10))
+        self.assertEqual(len(rules), 4)
+        self.assertEqual([len(b) for _, b in batches], [50, 50])
+
+    def test_oil_split_worker(self):
+        w = Worker(None)
+        w.store = Store(":memory:")
+        self.addCleanup(w.store.db.close)
+        w.erp = Mock()
+        data = (pieces("双面格", "单件", 60) + pieces("防辣椒油", "单件", 30)
+                + pieces("防辣椒油", "多件", 25))
+        def query(r, rows):
+            found = [x for x in data if r.matches(x)]
+            w.erp.counts = (len({x.order for x in found}), len(found))
+            return found
+        w.erp.query.side_effect = query
+        seen = set()
+        w.result.connect(lambda i, counts, status, detail: seen.add(i))
+        rules = node_schedule([["13:00", "双面格,防辣椒油", "单件和多件"]])["13:00"]
+        with patch("worker.datetime") as clock:
+            clock.now.return_value = now
+            w.execute("node", rules, 0, "", 60)
+        self.assertEqual(
+            [(c.args[0].reason, c.args[0].materials, len(c.args[1]))
+             for c in w.erp.prepare.call_args_list],
+            [("单件", "双面格", 60), ("单件和多件", "防辣椒油", 55)])
+        self.assertEqual(seen, {0, 1})
+        w.erp.submit.assert_not_called()
+
+    def test_oil_split_window(self):
+        from pathlib import Path
+        from tempfile import TemporaryDirectory
+        from main import Window, QApplication
+        app = QApplication.instance() or QApplication([])
+        with TemporaryDirectory() as temp:
+            win = Window(Path(temp))
+            try:
+                rules = node_schedule([["13:00", "双面格,防辣椒油", "单件和多件"]])["13:00"]
+                win.reset_results("节点", rules)
+                w = Worker(None)
+                w.store = Store(":memory:")
+                w.erp = Mock()
+                w.erp.empty_reason = ""
+                w.result.connect(win.query_result)
+                w.actual_rule.connect(win.show_actual_rule)
+                w.finished_rows.connect(win.show_finished_rows)
+                data = (pieces("双面格", "单件", 60) + pieces("防辣椒油", "单件", 30)
+                        + pieces("防辣椒油", "多件", 25))
+                def query(r, rows):
+                    found = [x for x in data if r.matches(x)]
+                    w.erp.counts = (len({x.order for x in found}), len(found))
+                    return found
+                w.erp.query.side_effect = query
+                with patch("worker.datetime") as clock:
+                    clock.now.return_value = now
+                    w.execute("node", rules, 0, "", 60)
+                w.store.db.close()
+                self.assertEqual(win.results.rowCount(), 2)
+                self.assertEqual(
+                    [[win.results.item(i, j).text() for j in range(3)] for i in range(2)],
+                    [["单件 · 双面格,防辣椒油", "90", "90"],
+                     ["多件 · 防辣椒油", "25", "25"]])
+                w.erp.submit.assert_not_called()
+            finally:
+                win.close()
+                win.store.db.close()
 
     def test_no_resubmit(self):
         worker = Worker(None)
