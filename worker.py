@@ -388,7 +388,7 @@ class Worker(QThread):
                 )
                 gaps = self.erp.gaps if isinstance(self.erp, ConnectedERP) else {}
                 partial = len(gaps)
-                detail = f"已识别 {self.erp.counts[1]} 张，{partial} 单条码数与网页总件数不符。"
+                detail = f"已识别 {self.erp.counts[1]} 张，{partial} 单生产侧张数与应产量不符。"
                 if excluded:
                     details = []
                     for x in found:
@@ -442,7 +442,7 @@ class Worker(QThread):
             merged = cross_rule_ready(items, results)
             if merged:
                 log(
-                    f"跨规则已找齐（待合并） {len(merged)} 单，按整单参与分批，生产与货架成品分别成批 · "
+                    f"跨规则已找齐 {len(merged)} 单，生产与货架成品分别成批，同排版的材质各自拆批 · "
                     + "、".join(sorted(merged))
                 )
             for j, (counts, gaps, detail) in notices.items():
@@ -454,7 +454,7 @@ class Worker(QThread):
                 if held:
                     states.append(f"整单未齐（暂缓） {len(held)} 单")
                 if found:
-                    states.append(f"跨规则已齐（待合并） {len(found)} 单")
+                    states.append(f"跨规则已齐（按材质拆批） {len(found)} 单")
                 if not states:
                     continue
                 if held:
@@ -462,9 +462,9 @@ class Worker(QThread):
                         f"订单 {order}（还差 {gaps[order]} 张）" for order in held
                     ) + "。" + detail
                 if found:
-                    detail += "；跨规则已齐（待合并）：" + "、".join(
+                    detail += "；跨规则已齐（按材质拆批）：" + "、".join(
                         f"订单 {order}（本类 {crossing[j][order][0]} 张 / 整单 "
-                        f"{'、'.join(map(str, crossing[j][order][1]))} 张，还差 0 张）"
+                        f"{'、'.join(map(str, crossing[j][order][1]))} 张）"
                         for order in found
                     ) + "。"
                 self.result.emit(j, counts, " · ".join(states), "；".join(extra[j] + [detail]))
@@ -559,12 +559,12 @@ class Worker(QThread):
         other = set(skipped) - short - waiting_merge
         log(
             f"计划 {len(batches)} 批   ·   等待 {count(waiting)} 张   ·   "
-            f"整单未齐（暂缓）{len(short)} 单   ·   跨规则已齐（待合并）{len(waiting_merge)} 单   ·   "
+            f"整单未齐（暂缓）{len(short)} 单   ·   跨规则已齐·未入批 {len(waiting_merge)} 单   ·   "
             f"其他排除 {len(other)} 单"
         )
         self.summary.emit(
             f"计划 {len(batches)} 批   ·   等待 {count(waiting)} 张   ·   "
-            f"暂缓 {len(short)} 单   ·   待合并 {len(waiting_merge)} 单   ·   跳过 {failed} 条规则"
+            f"暂缓 {len(short)} 单   ·   未入批 {len(waiting_merge)} 单   ·   跳过 {failed} 条规则"
             + ("   ·   " + split if action == "morning" else "")
             + ("   ·   仅网页核对" if live and not rows else "")
         )

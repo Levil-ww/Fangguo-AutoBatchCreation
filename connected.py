@@ -91,9 +91,9 @@ class ConnectedERP:
     def diagnosis(self, ex):
         return f"{self.stage} · {str(ex)[:200]}"
 
-    def partners(self, r, data):
+    def partners(self, r, data, batched=None):
         """生产补查同单成品。货架成品独立核对，不依赖生产列表。"""
-        if r.reason == "成品" or not incomplete_orders(data):
+        if r.reason == "成品" or not incomplete_orders(data, batched=batched):
             return {}
         # 同一订单中，10:30 前已核实的非裁剪条码也计入整单件数。
         prior = {}
@@ -104,7 +104,7 @@ class ConnectedERP:
         visible = {d["条码"].strip() for d in data}
         merged = {order: {code: n for code, n in prior[order].items() if code not in visible}
                   for order in incomplete_orders(data) if order in prior}
-        if not incomplete_orders(data, merged):
+        if not incomplete_orders(data, merged, batched=batched):
             return merged
         for order, part in self.partner_rows("成品").items():
             merged.setdefault(order, {}).update(part)
@@ -167,7 +167,10 @@ class ConnectedERP:
             f"命中 {self.counts[0]} 单 / {self.counts[1]} 码 " + self.empty_reason
         )
         before = len(self.partner_cache)
-        partners = self.partners(r, data)
+        # 成品可以直接从货架取得：先建批的成品张数从生产应产量里扣掉。
+        batched = {order: len(part) for order, part in
+                   getattr(self, "verified_parts", {}).get("成品", {}).items()}
+        partners = self.partners(r, data, batched)
         if len(self.partner_cache) != before:
             self.check()
             self.ensure_scope()
@@ -176,7 +179,7 @@ class ConnectedERP:
             self.ensure_scope()
             data = reply["rows"]
             self.counts = (len({d["订单号"] for d in data}), len({d["条码"] for d in data}))
-        items = parse(data, r.reason, api_rows, partners)
+        items = parse(data, r.reason, api_rows, partners, batched)
         if r.reason == "成品" and api_rows is None and any(
             not x.ok and "本筛选命中" not in x.exclusion for x in items
         ):
@@ -188,12 +191,13 @@ class ConnectedERP:
             self.ensure_scope()
             data = retry["rows"]
             self.empty_reason = retry.get("note", "")
-            items = parse(data, r.reason, partners=partners)
+            items = parse(data, r.reason, partners=partners, batched=batched)
             self.counts = (len({x.order for x in items}), len(items))
             self.report(f"复查命中 {self.counts[0]} 单 / {self.counts[1]} 码")
-        self.gaps = gaps(data, partners, finished=r.reason == "成品")
+        self.gaps = gaps(data, partners, finished=r.reason == "成品", batched=batched)
         self.partial = len(self.gaps)
-        matched = set() if r.reason == "成品" else incomplete_orders(data) - set(self.gaps)
+        matched = set() if r.reason == "成品" else (
+            set(partners) & (incomplete_orders(data) - set(self.gaps)))
         for order in matched:
             self.report(f"订单 {order} · 整单核对通过 · 补查条码 " + "、".join(partners[order]))
         for order, need in self.gaps.items():

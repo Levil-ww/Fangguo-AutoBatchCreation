@@ -57,7 +57,7 @@ def fetch(key, day, check, audited=False, stats=None, period=None):
     raise ValueError("超出查询页数限制")
 
 
-def enrich(items, rows, partners=None):
+def enrich(items, rows, partners=None, batched=None):
     out = []
     for x in items:
         if x.code not in rows:
@@ -92,7 +92,11 @@ def enrich(items, rows, partners=None):
     for x in out:
         expected = int(rows[x.code][0]["num"])
         actual = totals[x.order] + len((partners or {}).get(x.order, {}))
-        valid = actual <= expected if x.reason == "成品" else actual == expected
+        if x.reason == "成品":
+            valid = actual <= expected
+        else:
+            # 生产侧只核对应产量：总件数减去已建批或补查到的成品张数。
+            valid = actual == expected - (batched or {}).get(x.order, 0)
         checked.append(replace(x, ok=x.ok and valid))
     return checked
 

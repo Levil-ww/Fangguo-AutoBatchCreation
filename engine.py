@@ -399,16 +399,22 @@ def plan(items, rules, now, urgent=60, blocked=(), period=None, limits=None, mer
         g = [x for x in g if not held_model(x, now)]
         if not g:
             continue
-        for n, r in enumerate(rules):
-            if r.enabled and all(r.matches(x) for x in g):
-                keys = {batch_key(n, r, x) for x in g}
+        # 同排版按规则拆批：不同材质各入自己的池，绝不混进同一批；
+        # 有明细没有对应规则时整单暂不拆，避免少建或漏料。
+        parts = defaultdict(list)
+        for x in g:
+            n = next((n for n, r in enumerate(rules) if r.enabled and r.matches(x)), None)
+            if n is None:
+                skipped.append(key)
+                break
+            parts[n].append(x)
+        else:
+            for n, part in parts.items():
+                keys = {batch_key(n, rules[n], x) for x in part}
                 if len(keys) != 1:
                     skipped.append(key)
-                    break
-                pools[keys.pop()].append(g)
-                break
-        else:
-            skipped.append(key)
+                    continue
+                pools[keys.pop()].append(part)
 
     split_oil(pools, rules)
 

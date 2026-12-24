@@ -18,10 +18,10 @@ def model_from_row(row):
     return parts[2].strip() if len(parts) == 4 and parts[1] in ("定制", "标准") else ""
 
 
-def parse(rows, reason, api_rows=None, partners=None):
+def parse(rows, reason, api_rows=None, partners=None, batched=None):
     result = []
     seen = {}
-    gaps_ = gaps(rows, partners, finished=reason == "成品")
+    gaps_ = gaps(rows, partners, finished=reason == "成品", batched=batched)
     visible = {}
     for row in rows:
         visible.setdefault(row["订单号"], set()).add(row["条码"].strip())
@@ -64,10 +64,12 @@ def parse(rows, reason, api_rows=None, partners=None):
         partial = not issues and d["订单号"] in gaps_
         if d["订单号"] in gaps_:
             other = len((partners or {}).get(d["订单号"], {}))
+            done = (batched or {}).get(d["订单号"], 0)
             issues.append(
                 f"本筛选命中 {len(visible[d['订单号']])} 个完整条码"
-                + (f"，补查 {other} 个" if other else "")
-                + f"，网页总件数 {d.get('总件数') or '未知'}，还差 {gaps_[d['订单号']]} 张"
+                + (f"，补查成品 {other} 个" if other else "")
+                + (f"，已建批成品 {done} 张" if done else "")
+                + f"，网页总件数 {d.get('总件数') or '未知'}，生产还差 {gaps_[d['订单号']]} 张"
             )
         result.append(
             Item(
@@ -90,12 +92,13 @@ def parse(rows, reason, api_rows=None, partners=None):
     if api_rows is not None:
         from api import enrich
 
-        return enrich(result, api_rows, partners)
+        return enrich(result, api_rows, partners, batched)
     return result
 
 
-def gaps(rows, partners=None, *, finished=False):
-    """按订单号返回仍缺的张数：网页总件数 - 本筛选及补查到的完整条码数。"""
+def gaps(rows, partners=None, *, finished=False, batched=None):
+    """按订单号返回仍缺的张数。生产侧应产量 = 网页总件数 - 成品张数，
+    成品张数来自已建批的成品和本次补查到的成品条码，不要求成品条码补齐。"""
     groups = {}
     for d in rows:
         codes, totals = groups.setdefault(d["订单号"], (set(), set()))
@@ -108,19 +111,30 @@ def gaps(rows, partners=None, *, finished=False):
         other = (partners or {}).get(order, {})
         if codes.intersection(other):
             raise ValueError("同一完整条码同时出现在生产和成品中")
-        if totals and other:
-            codes.update(other)
-            totals.update(other.values())
-        # 货架成品独立入批，整单中还可能包含其他生产商品。
-        if finished and len(totals) == 1 and len(codes) < next(iter(totals)):
+        if not totals:
             continue
-        if totals and totals != {len(codes)}:
-            result[order] = max(max(totals) - len(codes), 0)
+        visible = len(codes.union(other))
+        total = max(totals)
+        # 货架成品独立入批，整单中还可能包含其他生产商品。
+        if finished and len(totals) == 1 and visible < total:
+            continue
+        if finished:
+            if totals != {visible}:
+                result[order] = max(total - visible, 0)
+            continue
+        # 生产侧只做「总件数 - 成品张数」的应产量，成品可以先单独建批。
+        # 同一订单的整单件数互相矛盾时仍按冲突处理，不放行。
+        if len(totals) > 1 or set(other.values()) - {total}:
+            result[order] = max(max(totals.union(other.values())) - visible, 0)
+            continue
+        need = total - len(other) - (batched or {}).get(order, 0)
+        if need > len(codes):
+            result[order] = need - len(codes)
     return result
 
 
-def incomplete_orders(rows, partners=None):
-    return set(gaps(rows, partners))
+def incomplete_orders(rows, partners=None, *, batched=None):
+    return set(gaps(rows, partners, batched=batched))
 
 
 def incomplete(rows):
