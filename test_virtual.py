@@ -49,7 +49,7 @@ class VirtualRows(TestCase):
             page.evaluate("""() => {
               window.permanent=false;
               document.body.insertAdjacentHTML('afterbegin',
-                '<div>排版方案 生产<label>排版方案<input type="checkbox" checked></label></div><div id="sel">已选 0 条</div>');
+                '<div><label>排版方案<input type="checkbox"></label><span class="el-select__wrapper" onclick="this.nextElementSibling.hidden=false">默认方案</span><li hidden class="el-select-dropdown__item" onclick="this.previousElementSibling.innerText=this.innerText;this.hidden=true">生产</li></div><div id="sel">已选 0 条</div>');
               const picked=new Set();
               const draw=()=>{
                 paint();
@@ -73,6 +73,58 @@ class VirtualRows(TestCase):
             self.assertEqual(page.evaluate(verify, args), {"ready": True})
             args["codes"][1] = "10"
             self.assertIn("不一致", page.evaluate(verify, args)["error"])
+            browser.close()
+
+    def test_normal_query_color_cleanup(self):
+        source = Path("factory.js").read_text(encoding="utf8")
+        source = source.replace("    const current=info();", "    return; const current=info();")
+        source = source.replace("    await clear(mat);", "    await clear(mat); return true;")
+        with sync_playwright() as pw:
+            browser = pw.chromium.launch(channel="msedge")
+            page = browser.new_page()
+            page.set_content("""已选0条<div class="el-cascader"><input placeholder="材质/工艺"></div>
+                <div id="old" data-fg-auto-standard="1"><span class="el-tag">标准<button
+                  class="el-tag__close" onclick="this.parentElement.remove()"></button></span></div>
+                <div id="manual"><span class="el-tag">定制</span></div>""")
+            for reason in ("单件", "多件", "成品"):
+                args = dict(op="query", rule=dict(node=True, reason=reason))
+                self.assertEqual(page.evaluate("(" + source + ")", args), True)
+                self.assertEqual(page.inner_text("#old"), "")
+                self.assertEqual(page.inner_text("#manual"), "定制")
+            browser.close()
+
+    def test_layout_popup(self):
+        source = Path("factory.js").read_text(encoding="utf8")
+        source = source.replace("    const current=info();", "    return; const current=info();")
+        source = source.replace("await verifySelection(true);", "")
+        with sync_playwright() as pw:
+            browser = pw.chromium.launch(channel="msedge")
+            page = browser.new_page()
+            for layout in ("生产", "货架成品"):
+                page.set_content(f"""已选 0 条<div><button onclick="this.remove()">审核并生成批次</button>
+                    <label>排版方案：<input type="checkbox" checked>
+                    <span class="el-dropdown" onmouseenter="document.querySelector('aside').hidden=false">默认方案</span>
+                    </label></div>
+                    <aside class="el-popper" hidden><div onclick="document.querySelector('span').innerText=this.innerText;this.parentElement.hidden=true">
+                    <span>UV:{layout}</span></div></aside>""")
+                result = page.evaluate("(" + source + ")", dict(op="prepare", layout=layout))
+                self.assertEqual(result, {"ready": True})
+                self.assertEqual(page.locator("button").count(), 1)
+            browser.close()
+
+    def test_expand_page(self):
+        source = Path("factory.js").read_text(encoding="utf8")
+        source = source.replace('if(cmd.op==="status")return info();',
+                                'if(cmd.op==="status"){await expandPage();return true;}')
+        source = source.replace("    const current=info();", "    return; const current=info();")
+        with sync_playwright() as pw:
+            browser = pw.chromium.launch(channel="msedge")
+            page = browser.new_page()
+            page.set_content("""全部结果(244条)<div class="el-pagination__sizes">
+                <div class="el-select" onclick="document.querySelector('li').hidden=false">200条/页</div>
+                <li hidden class="el-select-dropdown__item" onclick="this.previousElementSibling.innerText=this.innerText;this.hidden=true">500条/页</li></div>""")
+            self.assertEqual(page.evaluate("(" + source + ")", dict(op="status")), True)
+            self.assertEqual(page.inner_text(".el-select"), "500条/页")
             browser.close()
 
     def test_background_embedded_table(self):

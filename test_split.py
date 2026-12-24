@@ -38,6 +38,32 @@ class Split(TestCase):
         self.assertFalse(store.verified_parts("B")["成品"])
         self.assertEqual(store.verified_parts("A")["成品"]["O"],{FIN["条码"]:2})
 
+    def test_partner_changed_restarts_finished_query(self):
+        e = ConnectedERP(Mock(), Mock(), Mock(), Mock())
+        e.ensure_scope = Mock()
+        e.period = (NOW.replace(hour=0), NOW)
+        e.call = Mock(side_effect=[dict(rows=[FIN]), ValueError("订单列表发生变化"),
+                                   dict(rows=[FIN]), dict(rows=[PROD]), dict(rows=[]), dict(rows=[FIN])])
+        result = e.query(RULES[1])
+        self.assertEqual([x.code for x in result if x.ok], [FIN["条码"]])
+        self.assertEqual([call.kwargs["rule"]["reason"] for call in e.call.call_args_list],
+                         ["成品", "多件", "成品", "多件", "单件", "成品"])
+        e.call = Mock(side_effect=ValueError("订单列表发生变化"))
+        with self.assertRaisesRegex(ValueError, "订单列表发生变化"):
+            e.query(RULES[1])
+        self.assertEqual(e.call.call_count, 2)
+
+    def test_cut_after_verified_sibling(self):
+        e = ConnectedERP(Mock(),Mock(),Mock(),Mock())
+        e.ensure_scope = Mock()
+        e.period = (NOW.replace(hour=0), NOW)
+        e.verified_parts = {"多件":{"O":{"160730327802":2}}}
+        e.call = Mock(return_value=dict(rows=[dict(PROD, 型号="裁剪有图")]))
+        items = e.query(RULES[0])
+        self.assertEqual([x.code for x in items if x.ok], [PROD["条码"]])
+        self.assertFalse(e.gaps)
+        e.call.assert_called_once()
+
     def test_missing_or_same_code(self):
         self.assertFalse(parse([PROD],"多件")[0].ok)
         self.assertFalse(parse([PROD],"多件",partners={"O":{"other":3}})[0].ok)

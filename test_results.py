@@ -39,7 +39,7 @@ class Results(TestCase):
                                 r.materials,
                                 r.colors,
                                 1,
-                                datetime.now(),
+                                datetime.now(), model="标准",
                             )
                             for x in range(2)
                         ]

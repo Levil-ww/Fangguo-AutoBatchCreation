@@ -20,6 +20,31 @@ class Morning(TestCase):
             self.assertEqual([len(b) for _, b in batches], expected)
             self.assertFalse(waiting or skipped)
 
+    def test_simulation_plans_before_first_pick(self):
+        w = Worker(None)
+        w.store = Store(":memory:")
+        self.addCleanup(w.store.db.close)
+        w.erp = Mock()
+        def query(r, rows):
+            if r.reason == "成品":
+                data = [Item(r.finished_kind, r.finished_kind, "成品", "双面格",
+                             "标准", 1, now, kind=r.finished_kind, model="标准")]
+            else:
+                data = singles(r.materials.split(",")[0], 188 if r.materials == "吸水皮革" else 120)
+            w.erp.counts = len(data), len(data)
+            return data
+        w.erp.query.side_effect = query
+        w.erp.prepare.side_effect = ValueError("控件不可用")
+        results = {}
+        w.finished_rows.connect(lambda i, rows: results.update({i: rows}))
+        with self.assertRaisesRegex(ValueError, "控件不可用"):
+            w.execute("morning", morning_rules(), 0, "", 60)
+        self.assertEqual([row[1][1] for rows in results.values() for row in rows],
+                         [94, 94, 60, 60, 1, 1])
+        self.assertEqual(results[0][0][2], "模拟异常")
+        self.assertEqual(results[3][0][2], "已计划")
+        w.erp.submit.assert_not_called()
+
     def test_flow(self):
         events = []
         w = Worker(None)

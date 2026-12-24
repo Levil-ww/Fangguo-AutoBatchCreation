@@ -16,9 +16,61 @@ class Nodes(TestCase):
                     ("B","标准","定制"), ("B","定制","标准"), ("C","标准","")])]
         items = parse(rows, "多件")
         rules = node_schedule([["10:29,10:30", "双面格", "多件"]])["10:29"]
-        for minute, expected in [(29, ["B","B"]), (30, ["A","A","B","B","C"])]:
+        for minute, expected in [(29, ["A","B","B","C"]), (30, ["A","A","B","B","C"])]:
             batches, _, _ = plan(items, rules, datetime(2026,12,23,10,minute))
             self.assertEqual([x.order for _, b in batches for x in b],expected)
+
+    def test_model_codes(self):
+        from order_rows import model_from_row
+        for code, expected in [
+            ("双面格-定制-裁剪有图-蔓生花;80x130CM剪裁有图喬不用生产", "裁剪有图"),
+            ("双面格-定制-定制尺寸-中古大花;31.5x80CM", "定制尺寸"),
+            ("吸水皮革-标准-70x180-花漾之约;70x180", "70x180"),
+            ("双面格-标准-直径25-蔓生花;直径25", "直径25")]:
+            self.assertEqual(model_from_row({"商品编码": code}), expected)
+            self.assertEqual(model_from_row({"商品编码": code, "型号": "60x60"}), "60x60")
+
+    def test_cut_only(self):
+        w = Worker(None)
+        w.store = Store(":memory:")
+        self.addCleanup(w.store.db.close)
+        w.erp = Mock()
+        t = datetime(2026, 12, 24, 9, 15)
+        def query(r, rows):
+            w.erp.counts = (47, 47)
+            return [Item(str(i), str(i), "单件", "双面格", "定制", 1, t,
+                         model="裁剪有图" if i < 11 else ["定制尺寸","70x180","直径25"][i%3])
+                    for i in range(47)]
+        w.erp.query.side_effect = query
+        statuses = []
+        w.result.connect(lambda i, counts, status, detail: statuses.append(status))
+        rules = node_schedule([["09:15", "双面格", "单件"]])["09:15"]
+        with patch("worker.datetime") as clock:
+            clock.now.return_value = t
+            w.execute("node", rules, 0, "", 60)
+        self.assertIn("可参与 36 张 · 裁剪有图暂缓 11 张", statuses)
+        self.assertEqual(w.simulated, {str(i) for i in range(11,47)})
+        w.erp.submit.assert_not_called()
+
+    def test_cut_same_order(self):
+        w = Worker(None)
+        w.store = Store(":memory:")
+        self.addCleanup(w.store.db.close)
+        w.erp = Mock()
+        t = datetime(2026,12,24,10,29)
+        def query(r, rows):
+            w.erp.counts = (1, 2)
+            return [Item("o", str(i), "多件", "双面格", "定制", 1, t, model=m, order_total=2)
+                    for i,m in enumerate(["定制尺寸", "裁剪有图"])]
+        w.erp.query.side_effect = query
+        rules = node_schedule([["10:29","双面格","多件"]])["10:29"]
+        with patch("worker.datetime") as clock:
+            for minute in (29,30):
+                clock.now.return_value = t.replace(minute=minute)
+                w.execute("node",rules,0,"",60)
+        self.assertEqual([[x.code for x in c.args[1]] for c in w.erp.prepare.call_args_list],
+                         [["0"],["1"]])
+        w.erp.submit.assert_not_called()
 
     def test_options(self):
         self.assertEqual(node_schedule(NODE_DEFAULTS), {})
