@@ -181,6 +181,18 @@ async function fangguoPage(cmd) {
           await sleep(400);await collect();
         }
       }
+      // 虚拟列表可能在滚动结束后才挂载缺行，回到缺口两侧再采集。
+      if(map.size<n && !visit){
+        for(const offset of [-0.25,0.25]){
+          for(const k of missing().slice(0,8)){
+            if(Date.now()>cmd.expires-1500 || map.has(k))break;
+            root.scrollTop=Math.max(0,(k-.5)*root.scrollHeight/n-root.clientHeight*(.5+offset));
+            root.dispatchEvent(new Event("scroll"));
+            await sleep(250);guard();await collect();
+          }
+          if(map.size===n)break;
+        }
+      }
       if(map.size!==n)fail("共 "+n+" 条，缺少序号 "+missing().slice(0,8).join("、")+"，已补读仍不完整，未参与建批");
       if(new Set([...map.values()].map(d=>d.条码)).size!==n)fail("订单列表发生变化，条码重复");
     }finally{root.scrollTop=0}
