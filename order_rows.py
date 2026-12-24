@@ -1,6 +1,6 @@
 import re, time
 
-from engine import Item, datetime
+from engine import Item, datetime, MIXED_KIND
 
 URL = "https://fangguo.com/factory/usual/orderReview"
 BAD = "作废|锁单|退货|补差价|重做|缺货|缺图|配错素材|印刷原因|退款|取消|异常|冻结|拦截"
@@ -21,7 +21,7 @@ def model_from_row(row):
 def parse(rows, reason, api_rows=None, partners=None):
     result = []
     seen = {}
-    gaps_ = gaps(rows, partners)
+    gaps_ = gaps(rows, partners, finished=reason == "成品")
     visible = {}
     for row in rows:
         visible.setdefault(row["订单号"], set()).add(row["条码"].strip())
@@ -29,14 +29,17 @@ def parse(rows, reason, api_rows=None, partners=None):
         if not d.get("审核状态"):
             raise ValueError("无法读取审核状态")
         issues = []
-        for field, expected in (("审核状态", "未审核"), ("挂起状态", reason), ("挂起原因", reason)):
+        actual = d["单多"] if reason == MIXED_KIND else reason
+        if reason == MIXED_KIND and actual not in ("单件", "多件"):
+            raise ValueError("单多类型不符")
+        for field, expected in (("审核状态", "未审核"), ("挂起状态", actual), ("挂起原因", actual)):
             if field in d and d[field] != expected:
                 issues.append(f"{field}为「{d[field] or '空'}」，预期「{expected}」")
         for field, value in d.items():
             match = re.search(BAD, value)
             if match:
                 issues.append(f"{field}含「{match.group()}」")
-        if reason != "成品" and d["单多"] != reason:
+        if reason != "成品" and d["单多"] != actual:
             raise ValueError("单多类型不符")
         if reason == "成品" and d.get("单多") in ("单", "多"):
             d = dict(d, 单多=d["单多"] + "件")
@@ -70,7 +73,7 @@ def parse(rows, reason, api_rows=None, partners=None):
             Item(
                 d["订单号"],
                 code,
-                reason,
+                actual,
                 d["材质"],
                 d["颜色"],
                 1,
@@ -91,7 +94,7 @@ def parse(rows, reason, api_rows=None, partners=None):
     return result
 
 
-def gaps(rows, partners=None):
+def gaps(rows, partners=None, *, finished=False):
     """按订单号返回仍缺的张数：网页总件数 - 本筛选及补查到的完整条码数。"""
     groups = {}
     for d in rows:
@@ -108,6 +111,9 @@ def gaps(rows, partners=None):
         if totals and other:
             codes.update(other)
             totals.update(other.values())
+        # 货架成品独立入批，整单中还可能包含其他生产商品。
+        if finished and len(totals) == 1 and len(codes) < next(iter(totals)):
+            continue
         if totals and totals != {len(codes)}:
             result[order] = max(max(totals) - len(codes), 0)
     return result

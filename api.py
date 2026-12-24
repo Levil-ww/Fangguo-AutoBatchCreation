@@ -88,10 +88,13 @@ def enrich(items, rows, partners=None):
     totals = {}
     for x in out:
         totals[x.order] = totals.get(x.order, 0) + x.qty
-    return [
-        replace(x, ok=x.ok and totals[x.order] + len((partners or {}).get(x.order, {})) == int(rows[x.code][0]["num"]))
-        for x in out
-    ]
+    checked = []
+    for x in out:
+        expected = int(rows[x.code][0]["num"])
+        actual = totals[x.order] + len((partners or {}).get(x.order, {}))
+        valid = actual <= expected if x.reason == "成品" else actual == expected
+        checked.append(replace(x, ok=x.ok and valid))
+    return checked
 
 
 def verify(batch, rows):

@@ -2,12 +2,16 @@ import time, queue
 from dataclasses import asdict
 from datetime import datetime
 from order_rows import parse, gaps, incomplete_orders
-from engine import Rule
+from engine import Rule, MIXED_KIND
 import api
 
 
 class ConnectionLost(RuntimeError):
     pass
+
+
+class IncompleteList(ValueError):
+    """查询阶段重复缺行，尚未开始勾选。"""
 
 
 class ConnectedERP:
@@ -88,20 +92,22 @@ class ConnectedERP:
         return f"{self.stage} · {str(ex)[:200]}"
 
     def partners(self, r, data):
-        """补查另一类明细：生产规则补成品，成品规则补多件和单件，让整单在补查阶段凑齐。"""
-        if not incomplete_orders(data):
+        """生产补查同单成品。货架成品独立核对，不依赖生产列表。"""
+        if r.reason == "成品" or not incomplete_orders(data):
             return {}
         # 同一订单中，10:30 前已核实的非裁剪条码也计入整单件数。
-        prior = getattr(self, "verified_parts", {}).get(r.reason, {})
+        prior = {}
+        kinds = ("单件", "多件") if r.reason == MIXED_KIND else (r.reason,)
+        for kind in kinds:
+            for order, part in getattr(self, "verified_parts", {}).get(kind, {}).items():
+                prior.setdefault(order, {}).update(part)
         visible = {d["条码"].strip() for d in data}
         merged = {order: {code: n for code, n in prior[order].items() if code not in visible}
                   for order in incomplete_orders(data) if order in prior}
         if not incomplete_orders(data, merged):
             return merged
-        reasons = ("多件", "单件") if r.reason == "成品" else ("成品",)
-        for reason in reasons:
-            for order, part in self.partner_rows(reason).items():
-                merged.setdefault(order, {}).update(part)
+        for order, part in self.partner_rows("成品").items():
+            merged.setdefault(order, {}).update(part)
         return merged
 
     def partner_rows(self, reason):
@@ -128,14 +134,19 @@ class ConnectedERP:
         try:
             return self._query(r, api_rows)
         except ValueError as ex:
-            if str(ex) not in ("订单列表发生变化", "查询结果已变化"):
+            if "缺少序号" not in str(ex) and str(ex) not in ("订单列表发生变化", "查询结果已变化"):
                 raise
             self.check()
             self.ensure_scope()
             self.report(f"{ex}，清除补查缓存，重新搜索{r.reason}{r.finished_kind}并核对整单")
             self.partner_cache.clear()
             self.counts = None
-            return self._query(r, api_rows)
+            try:
+                return self._query(r, api_rows)
+            except ValueError as retry:
+                if "缺少序号" in str(retry):
+                    raise IncompleteList(str(retry)) from retry
+                raise
 
     def _query(self, r, api_rows=None):
         if not hasattr(self, "partner_cache"):
@@ -180,9 +191,9 @@ class ConnectedERP:
             items = parse(data, r.reason, partners=partners)
             self.counts = (len({x.order for x in items}), len(items))
             self.report(f"复查命中 {self.counts[0]} 单 / {self.counts[1]} 码")
-        self.gaps = gaps(data, partners)
+        self.gaps = gaps(data, partners, finished=r.reason == "成品")
         self.partial = len(self.gaps)
-        matched = incomplete_orders(data) - set(self.gaps)
+        matched = set() if r.reason == "成品" else incomplete_orders(data) - set(self.gaps)
         for order in matched:
             self.report(f"订单 {order} · 整单核对通过 · 补查条码 " + "、".join(partners[order]))
         for order, need in self.gaps.items():

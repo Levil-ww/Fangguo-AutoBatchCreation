@@ -1,7 +1,7 @@
 import threading, queue, traceback
 from PySide6.QtCore import QThread, Signal
 from engine import *
-from connected import ConnectedERP, ConnectionLost
+from connected import ConnectedERP, ConnectionLost, IncompleteList
 import api
 
 
@@ -76,6 +76,7 @@ class Worker(QThread):
         self.factory_id = ""
         self.simulated = set()
         self.automatic_morning = False
+        self.batch_rows = {}
         self.root = root
         self.queue = queue.Queue()
         self.stop = threading.Event()
@@ -271,6 +272,7 @@ class Worker(QThread):
             raise ValueError("当前版本正式提交需工厂 API Key 核对整单及异常状态")
         period = None
         failed = 0
+        self.unread_batches = 0
         model_details = {}
         production = []
         excluded_orders = []
@@ -301,7 +303,10 @@ class Worker(QThread):
                     self.check()
                     if shift_action(datetime.now()) != "morning":
                         return
-                    candidates.extend(self.erp.query(rule, rows if rows or mode else None))
+                    try:
+                        candidates.extend(self.erp.query(rule, rows if rows or mode else None))
+                    except IncompleteList as ex:
+                        log(f"早班检测跳过 {rule.label} · {ex}")
                 ready, _, _ = plan(candidates, rules, now, urgent, blocked, period)
                 total = len({x.order for _, batch in ready for x in batch})
                 if shift_action(datetime.now()) != "morning":
@@ -321,7 +326,7 @@ class Worker(QThread):
                     production, _, excluded_orders = plan(
                         items, rules, now, urgent, blocked, period
                     )
-                    self.show_morning_plan(production, rules, results)
+                    self.show_batch_plan(production, rules, results)
                     self.process_batches(production, rules, mode, key, now, period, live)
                     self.check()
                     items = []
@@ -357,7 +362,7 @@ class Worker(QThread):
                     elif "接口" in str(ex):
                         status = "接口待核实"
                     self.result.emit(i, None if r.grouped_finished else self.erp.counts, status, reason)
-                    if mode or isinstance(ex, (InterruptedError, ConnectionLost)):
+                    if (mode and not isinstance(ex, IncompleteList)) or isinstance(ex, (InterruptedError, ConnectionLost)):
                         raise
                     failed += 1
                     log("该规则跳过 · " + self.erp.diagnosis(ex))
@@ -523,6 +528,7 @@ class Worker(QThread):
         )
         remaining = batches
         if action in ("run", "node", "demo"):
+            self.show_batch_plan(batches, rules, results)
             for i, rule in enumerate(rules):
                 if not rule.grouped_finished:
                     continue
@@ -537,7 +543,7 @@ class Worker(QThread):
                         rule, results[i], [b for j, b in batches if j == i],
                         blocked, now, merged, limits is not None))
         if action == "morning":
-            self.show_morning_plan(remaining, rules, results)
+            self.show_batch_plan(remaining, rules, results)
             batches = production + remaining
             skipped.extend(excluded_orders)
             sizes = ["、".join(str(count(b)) for j, b in batches if j == i) or ("无" if i in results else "查询异常")
@@ -565,28 +571,31 @@ class Worker(QThread):
         if any(x.deadline is None for x in items):
             log("部分订单无承诺时间，按推送时间排序。")
         self.process_batches(remaining, rules, mode, key, now, period, live)
-        if failed:
-            log(f"本轮跳过 {failed} 条规则，本次预览仅含已核对的订单。")
+        if failed or self.unread_batches:
+            message = f"本轮跳过 {failed} 条规则、{self.unread_batches} 个批次，详见日志"
+            self.summary.emit(message)
+            log(message)
         log("本轮已完成" if mode else "预览完成，未提交审核")
 
-    def show_morning_plan(self, batches, rules, results):
-        self.morning_rows = {}
+    def show_batch_plan(self, batches, rules, results):
+        self.batch_rows = {}
         for i, rule in enumerate(rules):
             parts = [b for j, b in batches if j == i]
-            if not parts:
+            if not parts or (not rule.morning and (rule.grouped_finished or len(parts) < 2)):
                 continue
             rows = []
-            total = len(results[i])
+            total = count(results[i])
+            planned = sum(map(count, parts))
             for n, batch in enumerate(parts, 1):
                 name = rule.for_items(batch).label
-                counts = (len({x.order for x in batch}), len(batch))
+                counts = (len({x.order for x in batch}), count(batch))
                 rows.append((f"{name} · 第{n}/{len(parts)}批", counts, "已计划",
-                             f"查询 {total} 张，计划 {sum(map(len, parts))} 张，本批 {len(batch)} 张"))
-                self.morning_rows[id(batch)] = (i, n-1, rows)
+                             f"查询 {total} 张，计划 {planned} 张，本批 {count(batch)} 张"))
+                self.batch_rows[id(batch)] = (i, n-1, rows)
             self.finished_rows.emit(i, rows.copy())
 
-    def morning_status(self, batch, status, detail=""):
-        i, n, rows = self.morning_rows[id(batch)]
+    def batch_status(self, batch, status, detail=""):
+        i, n, rows = self.batch_rows[id(batch)]
         name, counts, _, note = rows[n]
         rows[n] = (name, counts, status, note + detail)
         self.finished_rows.emit(i, rows.copy())
@@ -594,18 +603,28 @@ class Worker(QThread):
     def process_batches(self, batches, rules, mode, key, now, period, live):
         for index, b in batches:
             self.check()
-            if not rules[index].morning:
-                self.process_one(index, b, rules, mode, key, now, period, live)
-                continue
+            displayed = id(b) in self.batch_rows
             try:
                 self.process_one(index, b, rules, mode, key, now, period, live)
+            except IncompleteList as ex:
+                # 仅重新查询阶段允许跳过，勾选、提交或核验异常仍中止。
+                self.unread_batches += 1
+                detail = f"{rules[index].label} · {ex}，本批跳过 {count(b)} 张"
+                self.message.emit(detail)
+                if displayed:
+                    self.batch_status(b, "列表未读全", " · " + detail)
+                else:
+                    self.result.emit(index, None, "列表未读全，部分或全部跳过", detail)
+                continue
             except MorningEnded:
-                self.morning_status(b, "早班截止", "")
+                self.batch_status(b, "早班截止", "")
                 raise
             except Exception as ex:
-                self.morning_status(b, "模拟异常" if not mode else "执行异常", " · " + str(ex))
+                if displayed:
+                    self.batch_status(b, "模拟异常" if not mode else "执行异常", " · " + str(ex))
                 raise
-            self.morning_status(b, "已模拟" if not mode else "已核实")
+            if displayed:
+                self.batch_status(b, "已模拟" if not mode else "已核实")
 
     def process_one(self, index, b, rules, mode, key, now, period, live):
         log = self.message.emit

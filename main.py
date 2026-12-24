@@ -256,7 +256,7 @@ class Window(QWidget):
         rl.addWidget(self.rt)
         rl.addWidget(
             QLabel(
-                "仅早班生产选择标准。后续生产按材质和单多件，成品只查一次，按材质分组。重复材质按同类首条启用规则执行。"
+                "PU 和镜面组启用的材质同时查单件和多件，合批时沿用首条规则的目标张数。其余生产分单多件，成品按材质分组。"
             )
         )
         hl = page("建批记录")
@@ -788,7 +788,7 @@ class Window(QWidget):
         d = QDialog(self)
         d.setWindowTitle("早班后自动模拟 · 本日有效")
         layout = QVBoxLayout(d)
-        layout.addWidget(QLabel("每行可填多个时间，如 09:30,13:20。留空不运行。成品自动分组，生产按单多件和材质查询。"))
+        layout.addWidget(QLabel("每行可填多个时间，如 09:30,13:20。留空不运行。成品自动分组，PU 组单件、多件合批，其余生产按单多件和材质查询。"))
         grid = QGridLayout()
         layout.addLayout(grid)
         controls = []
@@ -880,7 +880,7 @@ class Window(QWidget):
         self.probing = action == "morning" and boot is not None
         if action == "morning" and not self.probing and self.shift_plan:
             self.shift_plan.probe = None
-        rules = node_rules or (morning_rules() if action == "morning" else followup_rules(self.rules))
+        rules = node_rules or (morning_rules() if action == "morning" else production_rules(self.rules))
         mode, key, factory = boot or (self.mode.currentIndex(), self.key.text().strip(), None)
         if action in ("run", "demo", "morning", "node"):
             self.reset_results(

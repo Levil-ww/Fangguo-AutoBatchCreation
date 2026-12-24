@@ -265,16 +265,22 @@ async function fangguoPage(cmd) {
     click(pending);
     await sleep(300);
     const found=new Set();
+    const mixed=cmd.rule.reason==="单件和多件";
+    const types=mixed?["单件","多件"]:[cmd.rule.reason];
+    const active=new Set();
     for(const el of all("label")){
       const name=text(el).match(/^(正常单|单件|多件|成品|退货|补差价|作废\/锁单)\s*[(（]/)?.[1];
       if(!name)continue;
       found.add(name);
       const finishedOnly=cmd.rule.node || (cmd.rule.reason==="成品" && cmd.rule.morning);
-      const wanted=(!finishedOnly && name==="正常单")||name===cmd.rule.reason;
+      const empty=mixed && /[(（]\s*0\s*[)）]/.test(text(el));
+      const wanted=(!finishedOnly && name==="正常单")||(types.includes(name)&&!empty);
+      if(wanted)active.add(name);
       if(el.querySelector("input")?.checked!==wanted){click(el);await sleep(130)}
       if(el.querySelector("input")?.checked!==wanted)fail("挂起原因未生效");
     }
-    if(!found.has("正常单")||!found.has(cmd.rule.reason))fail("挂起原因不可用");
+    if(!found.has("正常单")||!types.some(t=>found.has(t)))fail("挂起原因不可用");
+    if(mixed&&!active.size)return {rows:[],note:"单件、多件均无订单"};
     if(cmd.rule.finished_kind){
       const box=one(all(".el-select").filter(e=>e.dataset.fgKind||text(e)==="单/多件"),"找不到单/多件下拉框");
       click(box.querySelector(".el-select__wrapper")||box);

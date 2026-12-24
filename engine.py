@@ -54,13 +54,16 @@ class Rule:
             return self
         present = {x.material for x in items}
         names = [m for m in self.materials.split(",") if m in present]
-        return replace(self, materials=",".join(names)) if names else self
+        reason = self.reason
+        if reason == MIXED_KIND and len({x.reason for x in items}) == 1:
+            reason = items[0].reason
+        return replace(self, reason=reason, materials=",".join(names)) if names else self
 
     def matches(self, x):
         if (self.morning or self.node) and self.reason == "成品":
             return x.reason == "成品" and (not self.finished_kind or x.kind == self.finished_kind)
         return (
-            x.reason == self.reason
+            (x.reason == self.reason or (self.reason == MIXED_KIND and x.reason in ("单件", "多件")))
             and x.material in self.materials.split(",")
             and (self.node or x.color in self.colors.split(","))
         )
@@ -125,6 +128,7 @@ def held_model(x, now):
     return (now.hour, now.minute) < (10, 30) and x.model.strip() == "裁剪有图"
 
 
+MIXED_KIND = "单件和多件"
 MIXED_MATERIALS = ("镜面皮革", "镜面皮革卷材", "pu防水")
 
 
@@ -170,6 +174,29 @@ def followup_rules(rules):
     return result
 
 
+def production_rules(rules):
+    """仅运行时合并 PU 组，保留配置表原有行供编辑。"""
+    result = []
+    mixed = None
+    names = set()
+    for r in followup_rules(rules):
+        materials = r.materials.split(",")
+        selected = set(materials).intersection(MIXED_MATERIALS)
+        if not selected:
+            result.append(r)
+            continue
+        rest = [m for m in materials if m not in selected]
+        if rest:
+            result.append(replace(r, materials=",".join(rest)))
+        if mixed is None:
+            mixed = replace(r, reason=MIXED_KIND, minimum=1)
+            result.append(mixed)
+        names.update(selected)
+    if mixed:
+        mixed.materials = ",".join(m for m in MIXED_MATERIALS if m in names)
+    return result
+
+
 MORNING_END = "08:30"
 
 
@@ -178,16 +205,11 @@ def shift_action(now):
 
 
 def shift_schedule(rules):
-    normal = []
-    for rule in followup_rules(rules):
-        if rule.grouped_finished:
-            normal.append(rule)
-            continue
-        names = [m for m in rule.materials.split(",") if m not in MIXED_MATERIALS]
-        if names:
-            normal.append(replace(rule, materials=",".join(names)))
-    mixed = [Rule(reason=k, materials=",".join(MIXED_MATERIALS), colors="",
-                  minimum=1, node=True) for k in ("单件", "多件")]
+    active = production_rules(rules)
+    normal = [r for r in active if r.reason != MIXED_KIND]
+    template = next((r for r in active if r.reason == MIXED_KIND),
+                    Rule(reason=MIXED_KIND, colors="", minimum=1, node=True))
+    mixed = [replace(template, materials=",".join(MIXED_MATERIALS))]
     return {"09:00": mixed, "10:30": normal, "11:30": normal,
             "13:00": normal + mixed, "15:00": normal, "16:00": normal + mixed}
 
@@ -251,6 +273,54 @@ def morning_batches(groups, rule):
 
 def count(batch):
     return sum(i.qty for i in batch)
+
+
+def multi_batches(groups, target):
+    """按优先级整单分配，超限时尽量均分，单笔超大的订单独立成批。"""
+    sizes = [count(g) for g in groups]
+    total = sum(sizes)
+    start = 0
+    while start < len(groups):
+        if total <= target:
+            yield [x for g in groups[start:] for x in g]
+            return
+        if sizes[start] > target:
+            yield groups[start]
+            total -= sizes[start]
+            start += 1
+            continue
+        if total <= 2 * target:
+            # 优先保留连续的订单。无法切成两批时也允许用后面的小单补齐。
+            reachable = {sizes[start]: None}
+            for i in range(start + 1, len(groups)):
+                for previous in list(reachable):
+                    size = previous + sizes[i]
+                    if size <= target:
+                        reachable.setdefault(size, (previous, i))
+                if (total + 1) // 2 in reachable:
+                    break
+            size = min(reachable, key=lambda n: (abs(total - 2*n), -n))
+            if total - size <= target:
+                first = {start}
+                while reachable[size] is not None:
+                    size, i = reachable[size]
+                    first.add(i)
+                for selected in (True, False):
+                    yield [x for i in range(start, len(groups)) if (i in first) == selected
+                           for x in groups[i]]
+                return
+        parts = (total + target - 1) // target
+        size = 0
+        end = start
+        while end < len(groups) and size + sizes[end] <= target:
+            new = size + sizes[end]
+            if size and total - size <= (parts - 1) * target and abs(new*parts-total) > abs(size*parts-total):
+                break
+            size = new
+            end += 1
+        yield [x for g in groups[start:end] for x in g]
+        total -= size
+        start = end
 
 
 def group_priority(group):
@@ -322,14 +392,22 @@ def plan(items, rules, now, urgent=60, blocked=(), period=None, limits=None, mer
         if r.morning and r.reason == "单件":
             batches.extend((n, b) for b in morning_batches(sorted(pools[n], key=priority), r))
             continue
-        b = []
         remaining = limits.get(pool, limits.get(n)) if limits is not None else None
+        chosen = []
         for g in sorted(pools[pool], key=priority):
             if remaining is not None:
                 if count(g) > remaining:
                     waiting.extend(g)
                     continue
                 remaining -= count(g)
+            chosen.append(g)
+        if (not r.morning and not r.exceed and r.reason in ("多件", MIXED_KIND)
+                and any(x.reason == "多件" for g in chosen for x in g)
+                and sum(count(g) for g in chosen) > r.target):
+            batches.extend((n, batch) for batch in multi_batches(chosen, r.target))
+            continue
+        b = []
+        for g in chosen:
             if (
                 b
                 and (not r.exceed or count(g) > r.target)
@@ -498,4 +576,4 @@ def node_schedule(entries):
                     seen.add(key)
                 result[point].append(Rule(reason=reason, materials=",".join(names),
                                           colors="", minimum=1, node=True))
-    return dict(result)
+    return {point: production_rules(rules) for point, rules in result.items()}
