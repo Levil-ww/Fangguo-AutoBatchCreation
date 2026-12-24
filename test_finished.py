@@ -2,7 +2,7 @@ from unittest import TestCase
 from unittest.mock import Mock
 from dataclasses import replace
 from datetime import datetime
-from engine import Item, Rule, morning_rules, plan, followup_rules, cross_rule_ready
+from engine import Item, Rule, count, morning_rules, plan, followup_rules, cross_rule_ready
 from connected import ConnectedERP
 
 
@@ -110,14 +110,86 @@ class Finished(TestCase):
         rules = [followup_rules([Rule(reason="单件", materials="双面格", minimum=1)])[0], self.r]
         self.assertEqual(plan([prod, locked], rules, now, merged=merged)[0], [])
 
-    def test_cross_rule_same_layout_waits(self):
+    def test_built_finished_offsets_production(self):
+        # 2 张半成品 + 1 张成品：成品先单独建批后，生产按 3 - 1 = 2 张判定为齐，无需补查成品。
         now = datetime(2026, 12, 23, 13, 46)
-        grid = Item("O", "A", "单件", "双面格", "", 1, now, ok=False, partial=True, order_total=2)
-        leather = Item("O", "B", "单件", "吸水皮革", "", 1, now, ok=False, partial=True, order_total=2)
+        rule = followup_rules([Rule(reason="多件", materials="双面格", minimum=1)])[0]
+        row = dict(self.rows[0], 订单号="P", 条码="p1", 单多="多件", 商品类型="半成品",
+                   挂起状态="多件", 材质="双面格", 总件数="3")
+        rows = [row, dict(row, 条码="p2")]
+        api = {code: (dict(tid="P", num=3, cancelStatus=False),
+                      dict(shipStatus=False, lockStatus=False, cancelStatus=False, refundStatus=False), {}, 1)
+               for code in ("p1", "p2")}
+        e = ConnectedERP(Mock(), Mock(), Mock(), Mock())
+        e.ensure_scope = Mock()
+        e.period = (now.replace(hour=0), now)
+        e.verified_parts = {"成品": {}, "多件": {}}
+        e.call = Mock(return_value=dict(rows=rows))
+        pending = e.query(rule, api)
+        self.assertFalse(any(x.ok for x in pending))
+        self.assertEqual(e.gaps, {"P": 1})
+        self.assertEqual(e.call.call_count, 3)
+        e.verified_parts = {"成品": {"P": {"f1": 3}}, "多件": {}}
+        e.partner_cache.clear()
+        e.call.reset_mock()
+        found = e.query(rule, api)
+        self.assertTrue(all(x.ok for x in found))
+        self.assertFalse(e.gaps)
+        e.call.assert_called_once()
+        batches, waiting, skipped = plan(found, [rule], now)
+        self.assertEqual([count(b) for _, b in batches], [2])
+        self.assertFalse(waiting or skipped)
+        locked = {code: (value[0], dict(value[1], lockStatus=True), value[2], value[3])
+                  for code, value in api.items()}
+        self.assertFalse(any(x.ok for x in e.query(rule, locked)))
+
+    def test_node_splits_materials_without_merge(self):
+        from unittest.mock import patch
+        from engine import Store
+        from worker import Worker
+        now = datetime(2026, 12, 23, 13, 46)
         rules = [
             followup_rules([Rule(reason="单件", materials="双面格", minimum=1)])[0],
             followup_rules([Rule(reason="单件", materials="吸水皮革", minimum=1)])[0],
         ]
-        merged = cross_rule_ready([grid, leather], {0: [grid], 1: [leather]})
+        data = [Item("O", "A", "单件", "双面格", "", 1, now, ok=False, partial=True, order_total=3),
+                Item("O", "B", "单件", "双面格", "", 1, now, ok=False, partial=True, order_total=3),
+                Item("O", "C", "单件", "吸水皮革", "", 1, now, ok=False, partial=True, order_total=3)]
+        w = Worker(None)
+        w.store = Store(":memory:")
+        self.addCleanup(w.store.db.close)
+        w.erp = Mock()
+        def query(r, rows):
+            found = [x for x in data if r.matches(x)]
+            w.erp.counts = (len({x.order for x in found}), len(found))
+            return found
+        w.erp.query.side_effect = query
+        messages = []
+        w.message.connect(messages.append)
+        with patch("worker.datetime") as clock:
+            clock.now.return_value = now
+            w.execute("node", rules, 0, "", 60)
+        self.assertEqual(
+            [(c.args[0].materials, [x.code for x in c.args[1]])
+             for c in w.erp.prepare.call_args_list],
+            [("双面格", ["A", "B"]), ("吸水皮革", ["C"])])
+        self.assertTrue(any("跨规则已找齐 1 单" in m for m in messages))
+        self.assertFalse(any("待合并" in m for m in messages))
+        w.erp.submit.assert_not_called()
+
+    def test_cross_rule_same_layout_splits(self):
+        now = datetime(2026, 12, 23, 13, 46)
+        grid = [Item("O", code, "单件", "双面格", "", 1, now, ok=False, partial=True, order_total=3)
+                for code in ("A", "B")]
+        leather = Item("O", "C", "单件", "吸水皮革", "", 1, now, ok=False, partial=True, order_total=3)
+        rules = [
+            followup_rules([Rule(reason="单件", materials="双面格", minimum=1)])[0],
+            followup_rules([Rule(reason="单件", materials="吸水皮革", minimum=1)])[0],
+        ]
+        merged = cross_rule_ready(grid + [leather], {0: grid, 1: [leather]})
         self.assertEqual(merged, {"O"})
-        self.assertEqual(plan([grid, leather], rules, now, merged=merged)[0], [])
+        batches, waiting, skipped = plan(grid + [leather], rules, now, merged=merged)
+        self.assertFalse(waiting or skipped)
+        self.assertEqual([(i, len(b)) for i, b in batches], [(0, 2), (1, 1)])
+        self.assertEqual([{x.material for x in b} for _, b in batches],
+                         [{"双面格"}, {"吸水皮革"}])
