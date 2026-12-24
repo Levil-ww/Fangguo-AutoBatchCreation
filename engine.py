@@ -130,6 +130,8 @@ def held_model(x, now):
 
 MIXED_KIND = "单件和多件"
 MIXED_MATERIALS = ("镜面皮革", "镜面皮革卷材", "pu防水")
+OIL = "防辣椒油"
+OIL_ALONE = 50
 
 
 def upgrade_mixed_rules(rules):
@@ -331,6 +333,41 @@ def batch_key(index, rule, item):
     return (index, finished_group(item.material)) if rule.grouped_finished else index
 
 
+def oil_rule(r):
+    """单独成批用的合成规则：没有对应查询行，界面上也没有对应规则行。"""
+    return r.node and r.reason == MIXED_KIND and r.materials == OIL
+
+
+def split_oil(pools, rules):
+    """节点规则里防辣椒油和双面格同池时，单件、多件合计达到 50 张就单独成批，
+    同批可含单件和多件；不足 50 张仍随原规则混批。
+    单独成批用合成规则，追加到 rules 末尾，调用方继续按批次索引取规则。"""
+    moved = []
+    taken = []
+    base = None
+    for key in list(pools):
+        n = key[0] if isinstance(key, tuple) else key
+        r = rules[n]
+        names = [m for m in r.materials.split(",") if m]
+        if not r.node or r.reason == "成品" or OIL not in names:
+            continue
+        groups = [g for g in pools[key] if all(x.material == OIL for x in g)]
+        if groups:
+            moved.append((key, groups))
+            taken.extend(groups)
+            base = base or r
+    if sum(count(g) for g in taken) < OIL_ALONE:
+        return
+    index = next((i for i, r in enumerate(rules) if oil_rule(r)), None)
+    if index is None:
+        rules.append(replace(base, reason=MIXED_KIND, materials=OIL, colors="", minimum=1))
+        index = len(rules) - 1
+    for key, groups in moved:
+        keep = {id(g) for g in groups}
+        pools[key] = [g for g in pools[key] if id(g) not in keep]
+        pools[index].extend(groups)
+
+
 def plan(items, rules, now, urgent=60, blocked=(), period=None, limits=None, merged=()):
     groups = defaultdict(list)
     seen = {}
@@ -372,6 +409,8 @@ def plan(items, rules, now, urgent=60, blocked=(), period=None, limits=None, mer
                 break
         else:
             skipped.append(key)
+
+    split_oil(pools, rules)
 
     def priority(g):
         due = min((x.deadline for x in g if x.deadline), default=datetime.max)

@@ -581,7 +581,16 @@ class Worker(QThread):
         self.batch_rows = {}
         for i, rule in enumerate(rules):
             parts = [b for j, b in batches if j == i]
-            if not parts or (not rule.morning and (rule.grouped_finished or len(parts) < 2)):
+            if not parts:
+                continue
+            if i not in results:
+                # 防辣椒油单独成批用的是合成规则，没有查询行，只在日志里列出张数。
+                self.message.emit(
+                    f"{rule.label} 单独成批 {len(parts)} 批 · "
+                    + "、".join(str(count(b)) for b in parts)
+                )
+                continue
+            if not rule.morning and (rule.grouped_finished or len(parts) < 2):
                 continue
             rows = []
             total = count(results[i])
@@ -613,7 +622,7 @@ class Worker(QThread):
                 self.message.emit(detail)
                 if displayed:
                     self.batch_status(b, "列表未读全", " · " + detail)
-                else:
+                elif not oil_rule(rules[index]):
                     self.result.emit(index, None, "列表未读全，部分或全部跳过", detail)
                 continue
             except MorningEnded:
