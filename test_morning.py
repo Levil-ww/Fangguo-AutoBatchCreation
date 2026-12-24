@@ -13,6 +13,28 @@ def singles(material, n):
 
 
 class Morning(TestCase):
+    def test_morning_threshold(self):
+        w = Worker(None)
+        w.store = Store(":memory:")
+        self.addCleanup(w.store.db.close)
+        w.erp = Mock()
+        w.erp.empty_reason = ""
+        t = now.replace(hour=8, minute=15)
+        def query(rule, rows):
+            result = singles("吸水皮革", 2) if rule.materials == "吸水皮革" else []
+            w.erp.counts = len(result), len(result)
+            return result
+        w.erp.query.side_effect = query
+        with patch("worker.datetime") as clock:
+            clock.now.return_value = t
+            w.execute("morning", morning_rules(), 0, "", 60, morning_minimum=3)
+            self.assertTrue(w.waiting_morning)
+            w.erp.prepare.assert_not_called()
+            w.execute("morning", morning_rules(), 0, "", 60, morning_minimum=2)
+            self.assertFalse(w.waiting_morning)
+            self.assertEqual(w.erp.prepare.call_count, 2)
+            w.erp.submit.assert_not_called()
+
     def test_split(self):
         for n, expected in [(0, []), (1, [1]), (2, [1,1]), (150, [75,75]),
                             (165, [83,82]), (196, [98,98]), (201, [67,67,67])]:
@@ -87,18 +109,23 @@ class Startup(TestCase):
             try:
                 window.worker.factory_id = "123"
                 window.set_session("已登录")
+                clock = patch("main.datetime").start()
+                self.addCleanup(patch.stopall)
+                clock.now.return_value = datetime(2026,12,24,8,45)
                 window.start = Mock()
                 window.auto_pending = True
                 window.startup()
                 window.startup()
-                window.start.assert_called_once_with(shift_action(datetime.now()), (0, "", ""))
+                window.start.assert_not_called()
+                self.assertIn("09:00", window.shift_plan.points)
                 window.key.setText("dummy-test-key")
                 with patch("main.confirm", return_value=True):
                     window.configure_boot()
                 self.assertTrue(window.store.get("boot_secret", ""))
                 window.auto_pending = True
                 window.startup()
-                window.start.assert_called_with(shift_action(datetime.now()), (0, "", ""))
+                window.start.assert_not_called()
+                self.assertEqual(window.shift_plan.boot, (0, "", "123"))
                 window.configure_boot()
                 self.assertEqual(window.store.get("boot_secret", ""), "")
             finally:

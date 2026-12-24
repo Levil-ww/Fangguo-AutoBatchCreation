@@ -1,7 +1,7 @@
 from datetime import datetime
 from unittest import TestCase
 from unittest.mock import Mock, patch
-from engine import node_schedule, NODE_DEFAULTS, plan, morning_rules, Store, Item
+from engine import ShiftPlan, shift_schedule, Rule, MIXED_MATERIALS, node_schedule, NODE_DEFAULTS, plan, morning_rules, Store, Item
 from order_rows import parse
 from worker import Worker
 
@@ -109,11 +109,40 @@ class Nodes(TestCase):
         win = Mock()
         win.busy = False
         win.schedule = None
-        win.node_factory = "123"
-        win.node_day = datetime.now().date()
-        win.nodes = node_schedule([["00:00","浴室吸水植绒","单件"]])
+        now = datetime(2026, 12, 24, 9)
+        win.ran_nodes = set()
+        win.shift_plan = ShiftPlan(now, shift_schedule([Rule()]), (0, "", "123"), 30)
         win.worker.pause.is_set.return_value = False
-        Window.tick(win)
-        Window.tick(win)
+        with patch("main.datetime") as clock:
+            clock.now.return_value = now
+            Window.tick(win)
+            Window.tick(win)
         win.start.assert_called_once()
         self.assertEqual(win.start.call_args.args[:2], ("node", (0,"","123")))
+
+    def test_shift_points(self):
+        points = shift_schedule([Rule(materials="双面格,pu防水"), Rule(reason="成品"),
+                                 Rule(materials="镜面皮革"), Rule(enabled=False)])
+        self.assertEqual(list(points), ["09:00","10:30","11:30","13:00","15:00","16:00"])
+        mixed = points["09:00"]
+        self.assertEqual([(r.reason,r.materials,r.minimum) for r in mixed],
+                         [(k, ",".join(MIXED_MATERIALS), 1) for k in ("单件","多件")])
+        for point in ("10:30","11:30","15:00"):
+            self.assertEqual([r.materials for r in points[point]], ["双面格",""])
+        for point in ("13:00","16:00"):
+            self.assertEqual(points[point], points["10:30"] + mixed)
+
+    def test_windows(self):
+        t = datetime(2026,12,24,8,29)
+        def make(now):
+            return ShiftPlan(now, shift_schedule([Rule()]), (0,"","123"), 30)
+        self.assertEqual(make(t).take(t)[0], "早班")
+        self.assertIsNone(make(t).take(t.replace(minute=30)))
+        self.assertIsNone(make(t).take(t.replace(hour=9,minute=1)))
+        for minute in [0,5,10]:
+            late = t.replace(hour=16,minute=minute)
+            schedule = make(late)
+            self.assertEqual(schedule.take(late)[0],"16:00")
+            self.assertIsNone(schedule.take(late))
+        self.assertIsNone(make(t).take(t.replace(hour=16,minute=11)))
+        self.assertIsNone(make(t).take(t.replace(day=25,hour=9,minute=0)))

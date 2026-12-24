@@ -14,8 +14,8 @@ RULES = followup_rules([Rule(reason="多件",minimum=1),Rule(reason="成品")])
 
 class Split(TestCase):
     def test_shift(self):
-        self.assertEqual(shift_action(NOW.replace(hour=8,minute=19,second=59)),"morning")
-        self.assertEqual(shift_action(NOW.replace(hour=8,minute=20)),"run")
+        self.assertEqual(shift_action(NOW.replace(hour=8,minute=29,second=59)),"morning")
+        self.assertEqual(shift_action(NOW.replace(hour=8,minute=30)),"run")
 
     def test_partner_lookup_and_api(self):
         e = ConnectedERP(Mock(),Mock(),Mock(),Mock())
