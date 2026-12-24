@@ -33,9 +33,27 @@ class Finished(TestCase):
         self.e.call = Mock(return_value=dict(rows=[extra]+self.rows))
         found = self.e.query(self.r)
         batches,_,skipped = plan(found,[self.r],datetime(2026,12,23,13,46))
-        self.assertEqual([len(b) for _,b in batches],[2])
-        self.assertEqual(skipped,["3"])
-        self.assertIn("总件数 4",found[0].exclusion)
+        self.assertEqual([len(b) for _,b in batches],[3])
+        self.assertEqual(skipped,[])
+        self.e.call.assert_called_once()
+        api = {extra["条码"]: (dict(tid="3", num=4, cancelStatus=False),
+                dict(shipStatus=False, lockStatus=False, cancelStatus=False, refundStatus=False), {}, 1)}
+        from order_rows import parse
+        self.assertTrue(parse([extra],"成品",api)[0].ok)
+        api["3"][1]["lockStatus"] = True
+        self.assertFalse(parse([extra],"成品",api)[0].ok)
+        self.assertFalse(parse([dict(extra, 挂起状态="锁单")],"成品")[0].ok)
+
+    def test_finished_group_short_orders(self):
+        # 合成 38 张完整订单和 31 张各缺同单其他商品的成品。
+        rows = [dict(self.rows[0], 订单号=str(i), 条码=str(i),
+                     总件数="1" if i < 38 else "2") for i in range(69)]
+        self.e.call = Mock(return_value=dict(rows=rows))
+        items = self.e.query(self.r)
+        batches, waiting, skipped = plan(items,[self.r],datetime(2026,12,23,14))
+        self.assertEqual([len(b) for _,b in batches],[69])
+        self.assertFalse(waiting or skipped)
+        self.e.call.assert_called_once()
 
     def test_full_codes_same_suffix(self):
         from engine import cross_rule_orders
@@ -46,7 +64,7 @@ class Finished(TestCase):
         self.assertEqual(len(items),2)
         self.assertTrue(all(x.ok for x in items))
         only = parse(pair[:1],"成品")
-        self.assertFalse(only[0].ok)
+        self.assertTrue(only[0].ok)
         self.assertEqual(list(cross_rule_orders({0:only,1:only}))[0][2],"跨规则仍缺条码")
         second = parse(pair[1:],"成品")
         self.assertEqual(list(cross_rule_orders({0:only,1:second}))[0][2],"跨规则已找齐")

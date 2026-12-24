@@ -75,6 +75,27 @@ class VirtualRows(TestCase):
             self.assertIn("不一致", page.evaluate(verify, args)["error"])
             browser.close()
 
+    def test_mixed_kind_checkboxes(self):
+        source = Path("factory.js").read_text(encoding="utf8")
+        source = source.replace("    const current=info();", "    return; const current=info();")
+        source = source.replace("    if(cmd.rule.finished_kind){",
+                                '    return all("label").filter(e=>e.querySelector("input").checked).map(text); if(cmd.rule.finished_kind){')
+        with sync_playwright() as pw:
+            browser = pw.chromium.launch(channel="msedge")
+            page = browser.new_page()
+            for a,b in [(1,2),(0,2),(1,0),(0,0)]:
+                page.set_content(f"""已选0条<div class="el-cascader"><input placeholder="材质/工艺"></div>
+                    <button>未审核</button><label><input type="checkbox" checked>正常单(1)</label>
+                    <label><input type="checkbox">单件({a})</label>
+                    <label><input type="checkbox">多件({b})</label>""")
+                args = dict(op="query", rule=dict(node=True, reason="单件和多件"))
+                result = page.evaluate("(" + source + ")", args)
+                if not a and not b:
+                    self.assertEqual(result["rows"], [])
+                else:
+                    self.assertEqual(result, [f"{k}({n})" for k,n in [("单件",a),("多件",b)] if n])
+            browser.close()
+
     def test_normal_query_color_cleanup(self):
         source = Path("factory.js").read_text(encoding="utf8")
         source = source.replace("    const current=info();", "    return; const current=info();")

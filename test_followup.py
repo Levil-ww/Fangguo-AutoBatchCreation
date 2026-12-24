@@ -27,7 +27,7 @@ class Followup(TestCase):
         self.assertEqual([r.label for r in rules], ["多件 · 双面格", "成品 · 按材质分组"])
 
     def test_mixed_small_batches(self):
-        from engine import upgrade_mixed_rules
+        from engine import upgrade_mixed_rules, production_rules
         now = datetime(2026, 12, 23, 12)
         rules = upgrade_mixed_rules(followup_rules([
             Rule(materials="pu防水,镜面皮革", target=4),
@@ -41,9 +41,12 @@ class Followup(TestCase):
                  for i, (reason, mat) in enumerate([
                      ("单件", "镜面皮革"), ("单件", "镜面皮革卷材"),
                      ("单件", "pu防水"), ("多件", "镜面皮革卷材")])]
+        rules = production_rules(rules)
         batches, waiting, skipped = plan(items, rules, now)
-        self.assertEqual([(i, len(b)) for i, b in batches], [(0, 3), (1, 1)])
+        self.assertEqual([(i, len(b)) for i, b in batches], [(0, 4)])
         self.assertFalse(waiting or skipped)
+        self.assertEqual(rules[0].for_items(items).reason, "单件和多件")
+        self.assertEqual(rules[0].for_items(items[-1:]).reason, "多件")
         self.assertEqual(rules[0].for_items(items[:1]).label, "单件 · 镜面皮革")
         self.assertEqual(len(plan(items[:1], rules, now)[0]), 1)
 

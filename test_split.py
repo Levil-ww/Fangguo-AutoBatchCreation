@@ -38,16 +38,16 @@ class Split(TestCase):
         self.assertFalse(store.verified_parts("B")["成品"])
         self.assertEqual(store.verified_parts("A")["成品"]["O"],{FIN["条码"]:2})
 
-    def test_partner_changed_restarts_finished_query(self):
+    def test_changed_restarts_finished_query(self):
         e = ConnectedERP(Mock(), Mock(), Mock(), Mock())
         e.ensure_scope = Mock()
         e.period = (NOW.replace(hour=0), NOW)
-        e.call = Mock(side_effect=[dict(rows=[FIN]), ValueError("订单列表发生变化"),
-                                   dict(rows=[FIN]), dict(rows=[PROD]), dict(rows=[]), dict(rows=[FIN])])
-        result = e.query(RULES[1])
-        self.assertEqual([x.code for x in result if x.ok], [FIN["条码"]])
-        self.assertEqual([call.kwargs["rule"]["reason"] for call in e.call.call_args_list],
-                         ["成品", "多件", "成品", "多件", "单件", "成品"])
+        for msg in ("订单列表发生变化","共 8 条，缺少序号 4"):
+            e.call = Mock(side_effect=[ValueError(msg), dict(rows=[FIN])])
+            result = e.query(RULES[1])
+            self.assertEqual([x.code for x in result if x.ok], [FIN["条码"]])
+            self.assertEqual([call.kwargs["rule"]["reason"] for call in e.call.call_args_list],
+                             ["成品", "成品"])
         e.call = Mock(side_effect=ValueError("订单列表发生变化"))
         with self.assertRaisesRegex(ValueError, "订单列表发生变化"):
             e.query(RULES[1])
@@ -69,6 +69,88 @@ class Split(TestCase):
         self.assertFalse(parse([PROD],"多件",partners={"O":{"other":3}})[0].ok)
         with self.assertRaises(ValueError):
             parse([PROD],"多件",partners={"O":{PROD["条码"]:2}})
+
+    def test_pu_mixed_query_prepare(self):
+        from engine import production_rules
+        rule, = production_rules([Rule(materials="pu防水,镜面皮革,镜面皮革卷材")])
+        e = ConnectedERP(Mock(),Mock(),Mock(),Mock())
+        e.ensure_scope = Mock()
+        e.period = (NOW.replace(hour=0), NOW)
+        single = dict(PROD, 订单号="S", 条码="1", 单多="单件",挂起状态="单件",总件数="1",材质="pu防水")
+        multiple = [dict(PROD,条码=str(i),材质=m) for i,m in enumerate(["镜面皮革","镜面皮革卷材"],2)]
+        for data,kind in [([single],"单件"),(multiple,"多件"),([single]+multiple,"单件和多件")]:
+            e.call = Mock(side_effect=[dict(rows=data),dict(rows=data),dict(ready=True)])
+            items = e.query(rule)
+            batches,waiting,skipped = plan(items,[rule],NOW)
+            self.assertEqual((waiting,skipped),([],[]))
+            self.assertEqual(len(batches),1)
+            batch = batches[0][1]
+            e.prepare(rule.for_items(batch),batch,None)
+            self.assertEqual(e.call.call_args_list[1].kwargs["rule"]["reason"],kind)
+            self.assertCountEqual(e.prepared["codes"],[x["条码"] for x in data])
+
+    def test_unread_batch_skipped_before_selection(self):
+        from worker import Worker
+        e = ConnectedERP(Mock(),Mock(),Mock(),Mock())
+        e.ensure_scope = Mock()
+        e.period = (NOW.replace(hour=0), NOW)
+        e.call = Mock(side_effect=[ValueError("共 8 条，缺少序号 4") for _ in range(2)] +
+                      [dict(rows=[FIN]),dict(ready=True),dict(released=True)])
+        w = Worker(None)
+        w.store = Store(":memory:")
+        self.addCleanup(w.store.db.close)
+        w.erp = e
+        w.unread_batches = 0
+        batches = [(0,parse([PROD],"多件")), (1,parse([FIN],"成品"))]
+        w.process_batches(batches,RULES,0,"",NOW,e.period,True)
+        self.assertEqual([c.args[0] for c in e.call.call_args_list],
+                         ["query","query","query","prepare","release"])
+        self.assertEqual(w.unread_batches,1)
+        self.assertEqual(w.simulated,{FIN["条码"]})
+
+    def test_normal_multi_split(self):
+        from engine import Item, count
+        rule = Rule(reason="多件", target=100, minimum=30, node=True)
+        for sizes, expected in [
+            ([2]*24 + [3]*23, [58,59]),
+            ([50,50], [100]),
+            ([60,60,40,40], [100,100]),
+            ([98,5], [5,98]),
+            ([101,2], [2,101]),
+            ([3]*80, [78,81,81]),
+        ]:
+            items = [Item(f"{i:03}",f"{i}-{j}","多件","双面格","标准",1,NOW)
+                     for i,size in enumerate(sizes) for j in range(size)]
+            batches,waiting,skipped = plan(items,[rule],NOW)
+            self.assertEqual(sorted(count(b) for _,b in batches), expected)
+            self.assertFalse(waiting or skipped)
+            self.assertCountEqual([x.code for _,b in batches for x in b],[x.code for x in items])
+            self.assertEqual(sum(len({x.order for x in b}) for _,b in batches),len(sizes))
+        self.assertEqual(plan(items[:12],[rule],NOW)[1],items[:12])
+
+    def test_multi_split_preview(self):
+        from worker import Worker
+        from engine import Item
+        from unittest.mock import patch
+        w = Worker(None)
+        w.store = Store(":memory:")
+        self.addCleanup(w.store.db.close)
+        w.erp = Mock()
+        items = [Item(f"{i:03}",f"{i}-{j}","多件","双面格","标准",1,NOW)
+                 for i in range(47) for j in range(2+(i<23))]
+        def query(*args):
+            w.erp.counts = (47,117)
+            return items
+        w.erp.query.side_effect = query
+        states = []
+        w.finished_rows.connect(lambda i,rows: states.append(rows))
+        with patch("worker.datetime") as clock:
+            clock.now.return_value = NOW
+            w.execute("run",[Rule(reason="多件",node=True)],0,"",60)
+        self.assertEqual(w.erp.prepare.call_count,2)
+        self.assertEqual(sorted(row[1][1] for row in states[-1]),[58,59])
+        self.assertEqual([row[2] for row in states[-1]],["已模拟","已模拟"])
+        w.erp.submit.assert_not_called()
 
     def test_quantity(self):
         items=parse([PROD,dict(PROD,条码="B")],"多件")

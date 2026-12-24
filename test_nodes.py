@@ -77,7 +77,7 @@ class Nodes(TestCase):
         rules = node_schedule([["12:15", "pu防水", "单件和多件"],
                                ["12:15","吸水皮革","成品"]])["12:15"]
         self.assertEqual([(r.reason,r.materials,r.colors) for r in rules],
-                         [("单件","pu防水",""),("多件","pu防水",""),("成品","","")])
+                         [("单件和多件","pu防水",""),("成品","","")])
         for entries in [[["12:10","浴室吸水科技布,浴室吸水植绒","单件"]],
                         [["24:60","pu防水","多件"]],
                         [["10:30,10:30","双面格","单件"]]]:
@@ -126,7 +126,7 @@ class Nodes(TestCase):
         self.assertEqual(list(points), ["09:00","10:30","11:30","13:00","15:00","16:00"])
         mixed = points["09:00"]
         self.assertEqual([(r.reason,r.materials,r.minimum) for r in mixed],
-                         [(k, ",".join(MIXED_MATERIALS), 1) for k in ("单件","多件")])
+                         [("单件和多件", ",".join(MIXED_MATERIALS), 1)])
         for point in ("10:30","11:30","15:00"):
             self.assertEqual([r.materials for r in points[point]], ["双面格",""])
         for point in ("13:00","16:00"):
