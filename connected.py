@@ -22,12 +22,14 @@ class ConnectedERP:
         self.closing = closing
         self.stage = "内置方果"
         self.report = lambda _: None
+        self.layout_verified = lambda before, after: None
         self.state = "待登录"
         self.scope = None
         self.period = None
         self.factory_changed = lambda _: None
         self.remember = lambda *_: None
         self.prepared = None
+        self.preview_finished = None
 
     def close(self):
         self.prepared = None
@@ -45,7 +47,7 @@ class ConnectedERP:
                 break
             except queue.Empty:
                 if time.time() > end + 1:
-                    raise ConnectionLost("内置页面未响应，请重新进入订单审核")
+                    raise ConnectionLost(f"内置页面未响应（{op}，等待 {timeout} 秒），请重新进入订单审核")
         else:
             raise ConnectionLost("窗口已关闭")
         if "error" in answer:
@@ -82,6 +84,7 @@ class ConnectedERP:
     def login(self):
         self.scope, self.period = self.inspect()
         self.partner_cache = {}
+        self.preview_finished = None
         self.verified_parts = {}
 
     def ensure_scope(self):
@@ -91,7 +94,7 @@ class ConnectedERP:
     def diagnosis(self, ex):
         return f"{self.stage} · {str(ex)[:200]}"
 
-    def partners(self, r, data, batched=None):
+    def partners(self, r, data, batched=None, preview=False):
         """生产补查同单成品。货架成品独立核对，不依赖生产列表。"""
         if r.reason == "成品" or not incomplete_orders(data, batched=batched):
             return {}
@@ -106,20 +109,20 @@ class ConnectedERP:
                   for order in incomplete_orders(data) if order in prior}
         if not incomplete_orders(data, merged, batched=batched):
             return merged
-        for order, part in self.partner_rows("成品").items():
+        for order, part in self.partner_rows("成品", preview).items():
             merged.setdefault(order, {}).update(part)
         return merged
 
-    def partner_rows(self, reason):
+    def partner_rows(self, reason, preview=False):
         if reason in self.partner_cache:
             return self.partner_cache[reason]
         self.report(f"按订单号和完整条码核对另一类明细 · {reason}")
         other = Rule(reason=reason, materials="", colors="", node=True)
         self.check()
-        self.ensure_scope()
         reply = self.call("query", rule=asdict(other))
         self.check()
-        self.ensure_scope()
+        if preview and reason == "成品":
+            self.preview_finished = (time.monotonic(), reply)
         lookup = {k: v.copy() for k, v in getattr(self, "verified_parts", {}).get(reason, {}).items()}
         for d in reply["rows"]:
             if (d.get("挂起状态") != reason or d.get("审核状态") != "未审核"
@@ -130,16 +133,16 @@ class ConnectedERP:
         self.partner_cache[reason] = lookup
         return lookup
 
-    def query(self, r, api_rows=None):
+    def query(self, r, api_rows=None, *, preview=False):
         try:
-            return self._query(r, api_rows)
+            return self._query(r, api_rows, preview)
         except ValueError as ex:
             if "缺少序号" not in str(ex) and str(ex) not in ("订单列表发生变化", "查询结果已变化"):
                 raise
             self.check()
-            self.ensure_scope()
             self.report(f"{ex}，清除补查缓存，重新搜索{r.reason}{r.finished_kind}并核对整单")
             self.partner_cache.clear()
+            self.preview_finished = None
             self.counts = None
             try:
                 return self._query(r, api_rows)
@@ -148,16 +151,24 @@ class ConnectedERP:
                     raise IncompleteList(str(retry)) from retry
                 raise
 
-    def _query(self, r, api_rows=None):
+    def _query(self, r, api_rows=None, preview=False):
         if not hasattr(self, "partner_cache"):
             self.partner_cache = {}
         self.stage = "内置方果 · 查询" + r.reason
         self.check()
-        self.ensure_scope()
-        self.report("沿用当前页面和推单日期，更新筛选条件")
-        reply = self.call("query", rule=asdict(r))
+        # factory.js checks the bound factory and dates before and after every search.
+        cached = self.preview_finished
+        if not preview or r.reason == "成品":
+            self.preview_finished = None
+        if (preview and cached and r.grouped_finished and not (r.materials or r.colors or r.finished_kind)
+                and time.monotonic() - cached[0] <= 30):
+            self.ensure_scope()
+            self.report("复用本轮补查的成品列表，按材质分组")
+            reply = cached[1]
+        else:
+            self.report("沿用当前页面和推单日期，更新筛选条件")
+            reply = self.call("query", rule=asdict(r))
         self.check()
-        self.ensure_scope()
         if reply.get("catalog"):
             self.remember(r.reason, r.materials, reply["catalog"])
         data = reply["rows"]
@@ -170,13 +181,11 @@ class ConnectedERP:
         # 成品可以直接从货架取得：先建批的成品张数从生产应产量里扣掉。
         batched = {order: len(part) for order, part in
                    getattr(self, "verified_parts", {}).get("成品", {}).items()}
-        partners = self.partners(r, data, batched)
-        if len(self.partner_cache) != before:
+        partners = self.partners(r, data, batched, preview)
+        if not preview and len(self.partner_cache) != before:
             self.check()
-            self.ensure_scope()
             reply = self.call("query", rule=asdict(r))
             self.check()
-            self.ensure_scope()
             data = reply["rows"]
             self.counts = (len({d["订单号"] for d in data}), len({d["条码"] for d in data}))
         items = parse(data, r.reason, api_rows, partners, batched)
@@ -185,10 +194,8 @@ class ConnectedERP:
         ):
             self.report("成品状态异常，重新查询一次核对")
             self.check()
-            self.ensure_scope()
             retry = self.call("query", rule=asdict(r))
             self.check()
-            self.ensure_scope()
             data = retry["rows"]
             self.empty_reason = retry.get("note", "")
             items = parse(data, r.reason, partners=partners, batched=batched)
@@ -218,8 +225,16 @@ class ConnectedERP:
         self.check()
         self.stage = "核对勾选与排版"
         args = dict(codes=codes, layout=r.layout)
-        if not self.call("prepare", **args).get("ready"):
+        self.report(f"排版方案 · 目标 {r.layout} · {r.label}")
+        result = self.call("prepare", **args)
+        if not result.get("ready"):
             raise ValueError("未完成勾选")
+        if result.get("after") != r.layout:
+            raise ValueError(f"排版方案未核实，目标 {r.layout}，当前 {result.get('after') or '未知'}")
+        before = result.get("before") or "未识别"
+        self.report(f"排版方案 · 已核实 {r.layout}（无需切换）" if before == r.layout else
+                    f"排版方案 · {before} → {r.layout}（勾选后已核实）")
+        self.layout_verified(before, result["after"])
         self.prepared = args
 
     def release(self, b):

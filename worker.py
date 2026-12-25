@@ -25,7 +25,7 @@ def finished_display(rule, found, planned=None, blocked=(), now=None, merged=(),
         label = rule.for_items(items).label if items else "成品 · " + "、".join(group)
         counts = (len({x.order for x in items}), count(items))
         if not items or planned is None:
-            entries.append((label, None if items else counts, "核对中" if items else "无匹配订单", ""))
+            entries.append((label, None if items else counts, "已查到 · 待分批" if items else "无匹配订单", f"已查到 {counts[0]} 单 / {counts[1]} 张，等待汇总" if items else ""))
             continue
         selected = {x.code for batch in batches[group] for x in batch}
         reasons = []
@@ -97,6 +97,7 @@ class Worker(QThread):
     options_ready = Signal(str, object)
     web_request = Signal(object)
     message = Signal(str)
+    layout_verified = Signal(str, str)
     actual_rule = Signal(int, str)
     finished_rows = Signal(int, object)
     result = Signal(int, object, str, str)
@@ -191,6 +192,7 @@ class Worker(QThread):
             self.check, self.display.emit, self.web_request.emit, self.closing
         )
         self.erp.report = self.progress
+        self.erp.layout_verified = self.layout_verified.emit
         self.erp.remember = self.remember
         self.erp.factory_changed = lambda value: setattr(self, "factory_id", value)
         while True:
@@ -279,7 +281,18 @@ class Worker(QThread):
         self.sync_ready.emit(ready, "；".join(notes))
 
     def execute(self, action, rules, mode, key, urgent, factory=None, choose=False,
-                morning_minimum=0, deadline="", scheduled=False):
+                morning_minimum=0, deadline="", scheduled=False, extra_preview=False):
+        self.preview_cancelled = False
+        if extra_preview:
+            # 临时模拟可重复查看同一批条码，不消耗调度的去重记录。
+            previous, self.simulated = self.simulated, set()
+            try:
+                return self._execute(action, rules, 0, key, urgent, factory, choose, 0, "", False)
+            finally:
+                self.simulated = previous
+        return self._execute(action, rules, mode, key, urgent, factory, choose, morning_minimum, deadline, scheduled)
+
+    def _execute(self, action, rules, mode, key, urgent, factory, choose, morning_minimum, deadline, scheduled):
         log = self.message.emit
         now = datetime.now()
         self.waiting_morning = False
@@ -326,7 +339,6 @@ class Worker(QThread):
             items = []
             if isinstance(self.erp, ConnectedERP):
                 self.erp.login()
-                self.refresh_session()
                 if factory and self.erp.scope["factory"] != factory:
                     raise ValueError("启动建批绑定的工厂不一致")
                 self.erp.verified_parts = self.store.verified_parts(self.erp.scope["factory"])
@@ -386,7 +398,10 @@ class Worker(QThread):
                 self.result.emit(i, None, "查询中", "")
                 log("查询 · " + r.label)
                 try:
-                    found = self.erp.query(r, rows if rows or mode else None)
+                    if not mode and isinstance(self.erp, ConnectedERP):
+                        found = self.erp.query(r, rows or None, preview=True)
+                    else:
+                        found = self.erp.query(r, rows if rows or mode else None)
                 except Exception as ex:
                     reason = self.erp.diagnosis(ex)
                     status = "列表未读全" if "缺少序号" in str(ex) else "查询异常"
@@ -438,7 +453,7 @@ class Worker(QThread):
                     items.extend(found)
                     continue
                 if found:
-                    self.result.emit(i, None, "核对中", f"查询命中 {count(found)} 张，正在核对整单")
+                    self.result.emit(i, None, "已查到 · 待分批", f"已查到 {count(found)} 张，等待其余规则查完后汇总整单")
                 else:
                     self.result.emit(i, (0, 0), "无匹配订单", str(self.erp.empty_reason or "筛选后无匹配订单"))
                 items.extend(found)
@@ -490,6 +505,7 @@ class Worker(QThread):
                 while not self.reply.wait(0.2):
                     self.check()
                 if self.limits is None:
+                    self.preview_cancelled = True
                     raise InterruptedError("取消数量选择")
                 limits = self.limits
         batches, waiting, skipped = plan(

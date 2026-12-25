@@ -1,5 +1,5 @@
 // Isolated Qt WebEngine application world.
-async function fangguoPage(cmd) {
+function fangguoPage(cmd) {
   // 硬闸：只有真实提交路径显式带 allowSubmit 才允许按「审核并生成批次」，页面层无法在模拟态误点。
   if(cmd.op==="submit"&&cmd.allowSubmit!==true)return {error:"未获得提交授权，已阻止审核并生成批次"};
   const sleep=ms=>new Promise(resolve=>setTimeout(resolve,ms));
@@ -334,12 +334,25 @@ async function fangguoPage(cmd) {
     if(!next||next.matches("label")||/菲林|审核|批次/.test(text(next)))return label;
     return next.matches(layoutControl)||next.querySelector(layoutControl)||layoutValue(next)?next:label;
   }
-  const layoutMatches=label=>{
+  const layoutMenu=".el-popper,.el-dropdown-menu,.el-select-dropdown,[role=menu],[role=listbox],.el-popover,[role=option],[role=menuitem],.el-dropdown-menu__item,.el-select-dropdown__item";
+  function currentLayout(label){
     const area=layoutArea(label);
-    return [label,area,...all(".el-dropdown,.el-dropdown-link,.el-select__selected-item,[aria-haspopup],span",area)]
-      .some(e=>layoutName(e)===cmd.layout) ||
-      all("input:not([type=checkbox])",area).some(e=>e.value===cmd.layout);
-  };
+    // Only the displayed value counts. The menu may be mounted inside the trigger.
+    const parts=[];
+    const walker=document.createTreeWalker(area,NodeFilter.SHOW_TEXT);
+    for(let node; (node=walker.nextNode()); ){
+      const el=node.parentElement;
+      if(el.closest(layoutMenu+",i,svg,script,style,[aria-hidden=true]") ||
+         !el.getClientRects().length || getComputedStyle(el).visibility==="hidden")continue;
+      parts.push(node.nodeValue);
+    }
+    const name=parts.join("").replace(/\s/g,"").replace(/^排版方案[:：]?/,"").replace(/^UV[:：]/i,"");
+    const values=new Set(all("input:not([type=checkbox]):not([type=hidden])",area)
+      .filter(e=>!e.closest(layoutMenu)).map(e=>e.value.trim()).filter(Boolean));
+    if(name)values.add(name);
+    return values.size===1?[...values][0]:"";
+  }
+  const layoutMatches=label=>currentLayout(label)===cmd.layout;
   async function chooseLayout(){
     const label=layoutLabel();
     if(!label.querySelector("input")?.checked){
@@ -361,10 +374,10 @@ async function fangguoPage(cmd) {
           !e.closest("label")?.innerText.includes("菲林");
       });
     if(!triggers.length)fail("找不到排版方案下拉按钮，目标："+cmd.layout);
-    const menu=".el-popper,.el-dropdown-menu,.el-select-dropdown,[role=menu],[role=listbox],.el-popover";
+    const menu=layoutMenu;
     const options=()=>all(".el-dropdown-menu__item,.el-select-dropdown__item,[role=menuitem],[role=option],li,"+
       menu.split(",").map(q=>q+" :is(span,div,a)").join(","))
-      .filter(e=>!e.closest("button,.virtual-table-row-tr") && layoutName(e)===cmd.layout);
+      .filter(e=>!e.closest("button,.virtual-table-row-tr,.el-icon-edit,[role=button][aria-label=编辑]") && layoutName(e)===cmd.layout);
     const mouse=(el,type)=>{
       guard();
       const box=el.getBoundingClientRect();
@@ -392,8 +405,13 @@ async function fangguoPage(cmd) {
       const targets=visible.filter(e=>!visible.some(x=>x!==e&&e.contains(x)));
       if(targets.length>1)fail("排版方案候选重复："+cmd.layout);
       if(targets.length){
-        click(targets[0]);
+        const target=targets[0];
+        const preventToggle=e=>e.preventDefault();
+        if(current.contains(target))target.addEventListener("click",preventToggle,{once:true});
+        try{click(target)}finally{target.removeEventListener("click",preventToggle)}
         await wait(()=>layoutMatches(layoutLabel()),"排版方案未切换到"+cmd.layout);
+        await sleep(350);
+        if(!layoutMatches(layoutLabel()))fail("排版方案切换后回退，目标："+cmd.layout+"，当前："+currentLayout(layoutLabel()));
         await wait(()=>layoutLabel().querySelector("input")?.checked,"排版方案已取消勾选");
         return;
       }
@@ -423,14 +441,26 @@ async function fangguoPage(cmd) {
     const layout=one(all("label").filter(e=>/^排版方案/.test(text(e))),"排版方案不明确");
     if(!layout.querySelector("input")?.checked||!layoutMatches(layout))fail("排版方案不一致");
   }
-  try{
-    if(cmd.op==="status")return info();
+  // A status read needs no timers or second WebEngine round trip.
+  if(cmd.op==="status"){
+    try{return info()}catch(e){return {error:e.message}}
+  }
+  return run().catch(e=>({error:e.message}));
+  async function run(){
     guard();
-    if(cmd.op==="query"||cmd.op==="options")return await query();
+    if(cmd.op==="query"||cmd.op==="options"){
+      const result=await query();
+      guard();
+      return result;
+    }
     if(cmd.op==="prepare"){
       if(selected()!==0)fail("已有勾选，请核实");
+      const before=currentLayout(layoutLabel());
       await chooseLayout();
-      await verifySelection(true);return {ready:true};
+      await verifySelection(true);
+      const after=currentLayout(layoutLabel());
+      if(after!==cmd.layout)fail("勾选后排版方案不一致，目标："+cmd.layout+"，当前："+after);
+      return {ready:true,before,after};
     }
     if(cmd.op==="release"){
       if(selected()===0)return {released:true};
@@ -442,6 +472,6 @@ async function fangguoPage(cmd) {
       return {clicked:true};
     }
     fail("未知操作");
-  }catch(e){return {error:e.message}}
+  }
 }
 

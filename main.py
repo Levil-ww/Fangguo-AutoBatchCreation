@@ -1,10 +1,11 @@
 import sys, os, re
 from pathlib import Path
 from PySide6.QtWidgets import *
-from PySide6.QtCore import Qt, QTimer, QTime, QLockFile, QEvent
+from PySide6.QtCore import Qt, QTimer, QTime, QLockFile
 from engine import *
 from app_version import VERSION
 from worker import Worker
+from ui_tables import DataTable, cell, QuantityDelegate, StatusDelegate, status_colors
 from daily_plan import DailyPlan, defaults, resolve, timing, condition, GROUPS
 from plan_dialog import PlanDialog
 from rule_picker import ChoiceButton, ReasonPicker, RuleSync
@@ -46,26 +47,11 @@ def row(layout, *controls):
     layout.addLayout(line)
 
 
-def table(headers):
-    t = QTableWidget(0, len(headers))
-    t.setHorizontalHeaderLabels(headers)
-    t.setSelectionBehavior(QAbstractItemView.SelectRows)
-    t.setSelectionMode(QAbstractItemView.SingleSelection)
-    t.setEditTriggers(QAbstractItemView.NoEditTriggers)
-    t.horizontalHeader().setSectionResizeMode(QHeaderView.Stretch)
-    t.verticalHeader().setDefaultSectionSize(40)
-    t.setShowGrid(False)
-    t.setAlternatingRowColors(True)
-    return t
-
-
 def fill(t, data):
     t.setRowCount(len(data))
     for i, values in enumerate(data):
         for j, v in enumerate(values):
-            cell = QTableWidgetItem(str(v))
-            cell.setToolTip(str(v))
-            t.setItem(i, j, cell)
+            t.setItem(i, j, cell(v))
 
 
 def clean(s):
@@ -87,10 +73,6 @@ def confirm(parent, title, desc):
 
 
 class Window(QWidget):
-    # 建批记录列宽：8 列全按权重铺满 viewport，短列保底宽度避免时间等被截断。
-    HISTORY_WEIGHTS = {0: 0.45, 1: 1.1, 2: 0.5, 3: 0.9, 4: 1.3, 5: 0.9, 6: 0.45, 7: 0.55}
-    HISTORY_MIN = {0: 60, 1: 172, 2: 70, 3: 88, 4: 90, 5: 80, 6: 58, 7: 80}
-
     def __init__(self, root):
         super().__init__()
         self.setWindowTitle(f"方果自动建批  ·  工厂端    {VERSION}  内置版")
@@ -159,6 +141,7 @@ class Window(QWidget):
             return l
 
         home = page("运行控制")
+        home.setSpacing(10)
         self.scope_label = QLabel("请在软件内登录方果并选择推单日期")
         self.scope_label.setStyleSheet("color:#124e8d;font-weight:bold")
         self.worker.display.connect(self.scope_label.setText)
@@ -179,9 +162,11 @@ class Window(QWidget):
         self.boot.clicked.connect(self.configure_boot)
         self.boot_label()
         self.build_settings(home)
+        self.extra_preview = False
+        self.execute_button = button("执行 / 启动调度", self.begin, True)
         row(
             home,
-            button("执行 / 启动调度", self.begin, True),
+            self.execute_button,
             button("暂停 / 继续", self.pause),
             button("停止调度与任务", self.stop),
             None,
@@ -190,13 +175,18 @@ class Window(QWidget):
         self.stats = QLabel()
         self.caption = QLabel("本轮查询结果")
         self.caption.setStyleSheet("font-size:16px;font-weight:bold")
-        row(home, self.caption, None, self.stats, button("复制表格", self.copy_results))
-        self.results = table(["规则", "计划订单数", "计划张数", "执行状态"])
-        self.results.verticalHeader().hide()
-        self.results.horizontalHeader().setSectionResizeMode(0, QHeaderView.Stretch)
-        for col, width in [(1, 135), (2, 135), (3, 230)]:
-            self.results.horizontalHeader().setSectionResizeMode(col, QHeaderView.Fixed)
-            self.results.setColumnWidth(col, width)
+        self.layout_status = QLabel()
+        self.layout_status.setStyleSheet("color:#08755d")
+        self.layout_path = []
+        self.worker.layout_verified.connect(self.show_layout)
+        row(home, self.caption, self.layout_status, None, self.stats, button("复制表格", self.copy_results))
+        self.results = DataTable(
+            ["规则", "计划订单数", "计划张数", "执行状态"],
+            (40, 17, 17, 26), (230, 116, 104, 174),
+        )
+        for col in (1, 2):
+            self.results.setItemDelegateForColumn(col, QuantityDelegate(self.results))
+        self.results.setItemDelegateForColumn(3, StatusDelegate(self.results))
         self.results.setMinimumHeight(206)
         home.addWidget(self.results, 1)
         self.summary = QLabel(
@@ -206,7 +196,7 @@ class Window(QWidget):
         home.addWidget(self.summary)
         self.note = QPlainTextEdit()
         self.note.setReadOnly(True)
-        self.note.setMaximumHeight(94)
+        self.note.setMaximumHeight(68)
         self.note.setPlaceholderText("点击结果行查看查询总数、暂缓和缺件原因")
         home.addWidget(self.note)
         self.console = QPlainTextEdit()
@@ -238,7 +228,7 @@ class Window(QWidget):
             ],
             None,
         )
-        self.rt = table(
+        self.rt = DataTable(
             [
                 "状态",
                 "挂起原因",
@@ -248,7 +238,9 @@ class Window(QWidget):
                 "最低张数",
                 "尾单截止",
                 "越界处理",
-            ]
+            ],
+            (8, 14, 26, 11, 10, 10, 10, 11),
+            (66, 98, 146, 90, 88, 88, 88, 90),
         )
         self.rt.cellDoubleClicked.connect(lambda *_: self.edit("修改"))
         rl.addWidget(self.rt)
@@ -271,16 +263,11 @@ class Window(QWidget):
             button("核实已创建", lambda: self.resolve(True)),
             button("确认未创建并解除锁定", lambda: self.resolve(False)),
         )
-        self.ht = table(
-            ["编号", "时间", "状态", "批次号", "类别", "挂起原因", "张数", "方案"]
+        self.ht = DataTable(
+            ["编号", "时间", "状态", "批次号", "类别", "挂起原因", "张数", "方案"],
+            (45, 110, 50, 90, 130, 90, 45, 55),
+            (60, 172, 70, 88, 90, 80, 58, 80), compact=True,
         )
-        # 列宽按权重铺满，短列有保底宽度。
-        self.ht.horizontalHeader().setSectionResizeMode(QHeaderView.Fixed)
-        self.ht.horizontalHeader().setDefaultAlignment(Qt.AlignCenter)
-        self.ht.setWordWrap(False)
-        self.ht.setStyleSheet("QTableWidget::item{padding:0 10px}")
-        self.ht.viewport().installEventFilter(self)
-        self.fit_history_widths()
         self.ht.cellDoubleClicked.connect(lambda *_: self.detail())
         hl.addWidget(self.ht)
         logs = page("详细日志")
@@ -458,7 +445,20 @@ class Window(QWidget):
         self.today.setToolTip(info)
         self.today.setText(self.today.fontMetrics().elidedText(info, Qt.ElideRight, 470))
 
+    def show_layout(self, before, after):
+        if not self.layout_path:
+            self.layout_path.append(before)
+        if self.layout_path[-1] != after or before != after:
+            self.layout_path.append(after)
+        path = " → ".join(self.layout_path)
+        self.layout_status.setToolTip(path)
+        self.layout_status.setText("排版已核实 · " + self.layout_status.fontMetrics().elidedText(
+            path, Qt.ElideLeft, 260))
+
     def reset_results(self, label, rules=None):
+        self.layout_path.clear()
+        self.layout_status.clear()
+        self.layout_status.setToolTip("")
         self.caption.setText(label)
         self.names = []
         self.row_ranges = []
@@ -470,10 +470,11 @@ class Window(QWidget):
             self.row_ranges.append(range(len(self.names), len(self.names) + len(labels)))
             self.names.extend(labels)
         self.stats.setText(f"本轮 {len(self.row_ranges)} 条规则 · 跟随网页日期")
+        self.results.clearSelection()
         self.results.setRowCount(len(self.names))
         for i in range(len(self.names)):
             self.set_result(i, None, "待查询", "")
-        self.note.setPlainText("数量按本轮最终计划统计。点击行查看查询总数和未入批原因。")
+        self.note.setPlainText("“—”表示尚未获取数量，0 表示本轮无计划。点击行查看查询结果和未入批原因。")
 
     def query_result(self, index, counts, status, detail):
         for row in self.row_ranges[index]:
@@ -509,31 +510,18 @@ class Window(QWidget):
             *(counts if counts is not None else ("未获取", "未获取")),
             status,
         ]
-        color = (
-            "#087651"
-            if status in ("通过", "已模拟", "已核实")
-            else (
-                "#ad430b"
-                if status.endswith("超时")
-                or "暂缓" in status
-                or "缺件" in status
-                or "核实" in status
-                or "未读全" in status
-                or "异常" in status
-                else "#245bad" if status == "查询中" else "#495d76"
-            )
-        )
         for j, v in enumerate(values):
-            item = QTableWidgetItem(str(v))
-            if j in (1, 2):
-                item.setTextAlignment(Qt.AlignCenter)
+            item = cell(v, (detail or status) if j == 3 else None)
             if j == 3:
-                item.setForeground(QColor(color))
+                item.setForeground(QColor(status_colors(status)[0]))
                 font = item.font()
                 font.setBold(True)
                 item.setFont(font)
-            item.setToolTip((detail or status) if j == 3 else str(v))
+            elif v == "未获取":
+                item.setForeground(QColor("#71839a"))
             self.results.setItem(i, j, item)
+        if self.results.item(i, 3).isSelected():
+            self.note.setPlainText(detail or status)
 
     def copy_results(self):
         lines = [["规则", "计划订单数", "计划张数", "执行状态"]]
@@ -596,9 +584,6 @@ class Window(QWidget):
                 for r in self.rules
             ],
         )
-        for i in range(self.rt.rowCount()):
-            for j in range(self.rt.columnCount()):
-                self.rt.item(i, j).setTextAlignment(Qt.AlignCenter)
 
     def edit(self, action):
         if self.busy or self.schedule:
@@ -703,38 +688,6 @@ class Window(QWidget):
         self.refresh()
         self.rt.selectRow(i)
 
-    def eventFilter(self, obj, event):
-        table = getattr(self, "ht", None)
-        if event.type() == QEvent.Resize and table is not None and obj is table.viewport():
-            self.fit_history_widths()
-        return super().eventFilter(obj, event)
-
-    def fit_history_widths(self):
-        """按权重铺满 viewport：低于保底宽度的列先钉住，余量再按权重分，取整误差补回主列。"""
-        total = self.ht.viewport().width()
-        widths = {}
-        free = dict(self.HISTORY_WEIGHTS)
-        rest = total
-        while free:
-            weight = sum(free.values())
-            part = {col: rest * share / weight for col, share in free.items()}
-            low = [col for col, width in part.items() if width < self.HISTORY_MIN[col]]
-            if not low:
-                widths.update({col: int(width) for col, width in part.items()})
-                break
-            for col in low:
-                widths[col] = self.HISTORY_MIN[col]
-                rest -= self.HISTORY_MIN[col]
-                del free[col]
-            if rest <= 0:
-                widths.update({col: self.HISTORY_MIN[col] for col in free})
-                break
-        gap = total - sum(widths.values())
-        if gap > 0:
-            widths[max(widths, key=lambda col: self.HISTORY_WEIGHTS[col])] += gap
-        for col, width in widths.items():
-            self.ht.setColumnWidth(col, width)
-
     def history(self):
         self.refresh_days()
         self.records = self.store.history(self.day.currentData())
@@ -760,10 +713,6 @@ class Window(QWidget):
                 for d in [json.loads(data)]
             ],
         )
-        self.fit_history_widths()
-        for i in range(self.ht.rowCount()):
-            for j in range(self.ht.columnCount()):
-                self.ht.item(i, j).setTextAlignment(Qt.AlignCenter)
 
     def refresh_days(self):
         today = datetime.now().strftime("%Y-%m-%d")
@@ -882,14 +831,31 @@ class Window(QWidget):
         self.worker.accept = confirm(self, "确认真实审核并建批？", desc)
         self.worker.reply.set()
 
+    def update_execute_button(self):
+        paused = self.worker.pause.is_set()
+        preview = self.schedule and self.mode.currentIndex() == 0
+        self.execute_button.setEnabled(not self.busy and not paused and bool(not self.schedule or preview))
+        if preview:
+            self.execute_button.setText("立即模拟一次")
+            self.execute_button.setToolTip("按当前时间手动模拟，不占用计划次数，不影响后续模拟条码。")
+        else:
+            self.execute_button.setText("调度中" if self.schedule else "执行 / 启动调度")
+            self.execute_button.setToolTip("")
+
     def lock_schedule(self, locked):
+        self.update_execute_button()
         for field in (self.mode, self.key, self.trigger, self.interval, self.urgent, self.boot):
             field.setEnabled(not locked)
         self.plan_button.setText("查看今日计划" if locked else "编辑定时计划")
 
     def begin(self, automatic=False):
-        if self.busy or self.schedule:
+        if self.busy:
             return
+        if self.schedule:
+            if automatic or self.mode.currentIndex() or self.worker.pause.is_set():
+                return
+            self.log("立即模拟一次 · 不占用定时任务次数")
+            return self.start("run", extra_preview=True)
         if self.browser is None:
             self.open_factory()
             return
@@ -965,7 +931,7 @@ class Window(QWidget):
         elif self.schedule == 1 and now >= self.next:
             self.start("run")
 
-    def start(self, action, boot=None, node_rules=None, minimum=0, deadline=""):
+    def start(self, action, boot=None, node_rules=None, minimum=0, deadline="", extra_preview=False):
         if self.busy or (self.schedule and action != "run" and boot is None):
             return
         self.auto_pending = False
@@ -974,6 +940,10 @@ class Window(QWidget):
         self.action = action
         rules = node_rules or (morning_rules() if action == "morning" else production_rules(self.rules))
         mode, key, factory = boot or (self.mode.currentIndex(), self.key.text().strip(), None)
+        self.extra_preview = extra_preview
+        if extra_preview:
+            mode = 0
+            factory = self.daily.boot[2] if self.daily else self.worker.factory_id
         if action in ("run", "demo", "morning", "node"):
             self.reset_results(
                 ({"morning": "早班 · ", "node": "节点 · "}.get(action, ""))
@@ -983,6 +953,7 @@ class Window(QWidget):
             )
             self.summary.setText("正在查询，表格将逐行更新。")
         self.busy = True
+        self.update_execute_button()
         if self.browser and action in ("run", "morning", "node"):
             self.browser.setEnabled(False)
         self.state.setText("执行中")
@@ -992,8 +963,8 @@ class Window(QWidget):
             (
                 action,
                 rules, mode, key, self.urgent.value(), factory,
-                action == "run" and not self.schedule and boot is None,
-                minimum, deadline, boot is not None,
+                action == "run" and (not self.schedule or extra_preview) and boot is None,
+                minimum, deadline, boot is not None, extra_preview,
             )
         )
 
@@ -1006,6 +977,7 @@ class Window(QWidget):
         else:
             self.worker.pause.set()
             self.state.setText("将在安全点暂停")
+        self.update_execute_button()
 
     def stop(self):
         self.auto_pending = False
@@ -1026,10 +998,15 @@ class Window(QWidget):
             plan.finish(task, datetime.now(), success, self.worker.waiting_morning,
                         self.worker.expired, self.worker.plan_detail)
             self.update_today()
-        if not success:
+        if not success and self.extra_preview and self.schedule and self.worker.preview_cancelled:
+            self.summary.setText("已取消本次手动模拟，原调度继续。")
+            self.state.setText("调度中")
+        elif not success:
             if self.action in ("run", "demo", "morning", "node"):
                 for i in range(self.results.rowCount()):
-                    if self.results.item(i, 3).text() in ("待查询", "查询中", "核对中"):
+                    if self.results.item(i, 3).text() == "已查到 · 待分批":
+                        self.set_result(i, None, "已查到 · 未分批", self.results.item(i, 3).toolTip().split("，")[0] + "，本轮中止，未分批")
+                    elif self.results.item(i, 3).text() in ("待查询", "查询中", "核对中"):
                         self.set_result(i, None, "未完成", "任务提前中止")
                     elif self.results.item(i, 3).text() == "已计划":
                         self.results.item(i, 3).setText("未执行")
@@ -1041,7 +1018,10 @@ class Window(QWidget):
             self.state.setText("任务中止，请查看日志")
         else:
             self.state.setText("调度中" if self.schedule else "就绪")
-        self.next = datetime.now() + timedelta(minutes=self.interval.value())
+        if not self.extra_preview:
+            self.next = datetime.now() + timedelta(minutes=self.interval.value())
+        self.extra_preview = False
+        self.update_execute_button()
         self.history()
 
     def closeEvent(self, event):

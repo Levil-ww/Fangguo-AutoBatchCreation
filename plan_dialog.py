@@ -1,10 +1,40 @@
 from copy import deepcopy
 from uuid import uuid4
 from datetime import datetime
-from PySide6.QtCore import Qt, QTime, QTimer
+from PySide6.QtCore import QRect, Qt, QTime, QTimer
 from PySide6.QtWidgets import *
 from daily_plan import GROUPS, KINDS, defaults, resolve, timing, condition, task
 from engine import node_schedule
+from ui_tables import DataTable, cell
+
+
+class CenterCheck(QStyledItemDelegate):
+    """Qt 默认把勾选框画在单元格左侧，这里改为居中绘制，命中区域同步居中。"""
+
+    def box(self, option):
+        style = option.widget.style() if option.widget else QApplication.style()
+        width = style.pixelMetric(QStyle.PM_IndicatorWidth, option, option.widget)
+        height = style.pixelMetric(QStyle.PM_IndicatorHeight, option, option.widget)
+        rect = option.rect
+        return QRect(rect.x() + (rect.width() - width) // 2,
+                     rect.y() + (rect.height() - height) // 2, width, height)
+
+    def paint(self, painter, option, index):
+        opt = QStyleOptionViewItem(option)
+        self.initStyleOption(opt, index)
+        widget = opt.widget
+        style = widget.style() if widget else QApplication.style()
+        opt.features = opt.features & ~QStyleOptionViewItem.HasCheckIndicator
+        style.drawControl(QStyle.CE_ItemViewItem, opt, painter, widget)
+        check = QStyleOptionViewItem(opt)
+        check.rect = self.box(opt)
+        check.state = check.state | (QStyle.State_On if opt.checkState == Qt.Checked else QStyle.State_Off)
+        style.drawPrimitive(QStyle.PE_IndicatorItemViewItemCheck, check, painter, widget)
+
+    def editorEvent(self, event, model, option, index):
+        opt = QStyleOptionViewItem(option)
+        opt.rect = self.box(option)
+        return super().editorEvent(event, model, opt, index)
 
 
 def select(items, index):
@@ -108,19 +138,11 @@ class PlanDialog(QDialog):
         layout.setSpacing(12)
         layout.addWidget(QLabel("调度中，停止调度后可修改计划。" if locked else
             "模拟、半自动和全自动共用此计划。每天每项执行一次，已完成的任务修改后次日生效。"))
-        self.table = table = QTableWidget(0, 6)
-        table.setHorizontalHeaderLabels(["启用", "任务名称", "时间", "触发条件", "建批规则", "今日状态"])
-        table.setSelectionBehavior(QAbstractItemView.SelectRows)
-        table.setSelectionMode(QAbstractItemView.SingleSelection)
-        table.setEditTriggers(QAbstractItemView.NoEditTriggers)
-        table.setAlternatingRowColors(True)
-        table.setShowGrid(False)
-        table.setStyleSheet("QTableWidget::item {padding:0 10px} QTableWidget::item:selected {background:#dbeaff;color:#124e8d}")
-        table.verticalHeader().hide()
-        table.verticalHeader().setDefaultSectionSize(44)
-        table.horizontalHeader().setSectionResizeMode(QHeaderView.ResizeToContents)
-        table.horizontalHeader().setStretchLastSection(True)
-        table.horizontalHeader().setMinimumSectionSize(80)
+        self.table = table = DataTable(
+            ["启用", "任务名称", "时间", "触发条件", "建批规则", "今日状态"],
+            (7, 15, 15, 19, 15, 29), (60, 102, 110, 146, 105, 180),
+        )
+        table.setItemDelegateForColumn(0, CenterCheck(table))
         if locked:
             timer = QTimer(self)
             timer.timeout.connect(self.refresh_status)
@@ -161,7 +183,10 @@ class PlanDialog(QDialog):
             status = self.plan.status(t, datetime.now())
             if self.owner.active_task and self.owner.active_task[1]["id"] == t["id"]:
                 status = "正在执行"
-            self.table.item(i, 5).setText(status)
+            item = self.table.item(i, 5)
+            if item.text() != status:
+                item.setText(status)
+                item.setToolTip(status)
 
     def reload(self, selected=None):
         self.tasks.sort(key=lambda t: t["start"])
@@ -169,7 +194,7 @@ class PlanDialog(QDialog):
         for i, t in enumerate(self.tasks):
             values = ["", t["name"], timing(t), condition(t), GROUPS[t["group"]], self.plan.status(t, datetime.now())]
             for j, value in enumerate(values):
-                item = QTableWidgetItem(value)
+                item = cell(value)
                 if j == 0:
                     item.setCheckState(Qt.Checked if t["enabled"] else Qt.Unchecked)
                     if self.locked:
