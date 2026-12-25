@@ -13,7 +13,9 @@ stack.addWidget(b)
 stack.addWidget(QWidget())
 stack.resize(1170,820)
 stack.show()
-html="""<div>全部结果(37条)</div>
+html="""<div>批次管理 订单审核 (123)</div>
+<div>推单日期 <span class="el-date-editor"><input value="2026-12-19 00:00:00"><input value="2026-12-25 23:59:59"></span></div>
+<div>全部结果(37条)</div>
 <div class="order-review-table-wrap"><div class="vue-recycle-scroller" style="height:200px;overflow:auto">
 <div class="virtual-table-row-th"></div><div id="data" style="height:1850px"></div></div></div>
 <script>
@@ -46,7 +48,18 @@ def poll():
 def run():
  stack.setCurrentIndex(1)
  b.setEnabled(False)
- b.script=b.script.replace('    if(cmd.op==="status")return info();','    if(cmd.op==="query")return {rows:await read()};').replace('    const current=info();','    return; const current=info();')
+ b.request((dict(op="status",expires=int(time.time()*1000)+7000),answer))
+ check_status()
+def check_status():
+ if answer.empty():
+  QTimer.singleShot(50,check_status)
+  return
+ status=answer.get()
+ if status.get("factory")!="123":
+  print("status failed",status,flush=True)
+  app.exit(3)
+  return
+ b.script=b.script.replace('  async function run(){','  async function run(){if(cmd.op==="query")return {rows:await read()};').replace('    const current=info();','    return; const current=info();')
  b.request((dict(op="query",expires=int(time.time()*1000)+18000),answer))
  poll()
 b.loadFinished.connect(lambda ok:QTimer.singleShot(300,run))

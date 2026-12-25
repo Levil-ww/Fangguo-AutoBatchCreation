@@ -79,7 +79,7 @@ class Split(TestCase):
         single = dict(PROD, 订单号="S", 条码="1", 单多="单件",挂起状态="单件",总件数="1",材质="pu防水")
         multiple = [dict(PROD,条码=str(i),材质=m) for i,m in enumerate(["镜面皮革","镜面皮革卷材"],2)]
         for data,kind in [([single],"单件"),(multiple,"多件"),([single]+multiple,"单件和多件")]:
-            e.call = Mock(side_effect=[dict(rows=data),dict(rows=data),dict(ready=True)])
+            e.call = Mock(side_effect=[dict(rows=data),dict(rows=data),dict(ready=True,after="生产")])
             items = e.query(rule)
             batches,waiting,skipped = plan(items,[rule],NOW)
             self.assertEqual((waiting,skipped),([],[]))
@@ -95,7 +95,7 @@ class Split(TestCase):
         e.ensure_scope = Mock()
         e.period = (NOW.replace(hour=0), NOW)
         e.call = Mock(side_effect=[ValueError("共 8 条，缺少序号 4") for _ in range(2)] +
-                      [dict(rows=[FIN]),dict(ready=True),dict(released=True)])
+                      [dict(rows=[FIN]),dict(ready=True,after="货架成品"),dict(released=True)])
         w = Worker(None)
         w.store = Store(":memory:")
         self.addCleanup(w.store.db.close)

@@ -32,19 +32,19 @@ class VirtualRows(TestCase):
             js = (
                 "("
                 + source.replace(
-                    '    if(cmd.op==="status")return info();',
-                    '    if(cmd.op==="status")return {rows:await read()};',
+                    '  async function run(){',
+                    '  async function run(){if(cmd.op==="read")return {rows:await read()};',
                 ).replace(
                     "    const current=info();", "    return; const current=info();"
                 )
                 + ")"
             )
-            result = page.evaluate(js, dict(op="status"))
+            result = page.evaluate(js, dict(op="read"))
             self.assertEqual(
                 [int(row["序号"]) for row in result["rows"]], list(range(1, 41))
             )
             page.evaluate("window.permanent=true;paint()")
-            failure = page.evaluate(js, dict(op="status"))
+            failure = page.evaluate(js, dict(op="read"))
             self.assertIn("缺少序号 5", failure["error"])
             page.evaluate("""() => {
               window.permanent=false;
@@ -67,10 +67,20 @@ class VirtualRows(TestCase):
               root.onscroll=draw;draw();
             }""")
             args = dict(op="prepare", codes=["1","9","24","40"], layout="生产")
-            self.assertEqual(page.evaluate(js, args), {"ready": True})
+            self.assertTrue(page.evaluate(js, args)["ready"])
             verify = js.replace("await verifySelection(true)", "await verifySelection(false)").replace(
                 'if(selected()!==0)fail("已有勾选，请核实");', "")
-            self.assertEqual(page.evaluate(verify, args), {"ready": True})
+            self.assertTrue(page.evaluate(verify, args)["ready"])
+            # A menu containing the desired option must not authorize a submit.
+            page.evaluate("""() => {
+                const control=document.querySelector('.el-select__wrapper');
+                control.innerHTML='<span>货架成品</span><aside class="el-popover"><span>生产</span></aside>';
+                document.body.insertAdjacentHTML('afterbegin','<button onclick="this.remove()">审核并生成批次</button>');
+            }""")
+            denied = page.evaluate(js, dict(args, op="submit", allowSubmit=True))
+            self.assertIn("排版方案不一致", denied["error"])
+            self.assertEqual(page.locator("button").count(), 1)
+            page.evaluate("document.querySelector('.el-select__wrapper').innerText='生产'")
             args["codes"][1] = "10"
             self.assertIn("不一致", page.evaluate(verify, args)["error"])
             browser.close()
@@ -129,7 +139,7 @@ class VirtualRows(TestCase):
                     <aside class="el-popper" hidden><div onclick="document.querySelector('span').innerText=this.innerText;this.parentElement.hidden=true">
                     <span>UV:{layout}</span></div></aside>""")
                 result = page.evaluate("(" + source + ")", dict(op="prepare", layout=layout))
-                self.assertEqual(result, {"ready": True})
+                self.assertTrue(result.get("ready"), result)
                 self.assertEqual(page.locator("button").count(), 1)
             browser.close()
 
@@ -149,7 +159,7 @@ class VirtualRows(TestCase):
                 <li>UV:货架成品</li><li>UV:生产</li></aside>""")
             for layout in ("生产", "货架成品", "生产"):
                 result = page.evaluate("(" + source + ")", dict(op="prepare",layout=layout))
-                self.assertEqual(result, {"ready": True})
+                self.assertTrue(result.get("ready"), result)
                 self.assertEqual(page.inner_text("[aria-haspopup]").removeprefix("UV:"),layout)
                 self.assertTrue(page.locator("aside").is_hidden())
                 self.assertEqual(page.locator("button").count(),2)
@@ -169,7 +179,7 @@ class VirtualRows(TestCase):
                 <label>菲林排版方案：<span>货架成品</span></label></div>
                 <aside hidden class="el-popper"><li onclick="document.querySelector('#value').innerText=this.innerText;this.parentElement.hidden=true">UV:货架成品</li></aside>""")
             result = page.evaluate("(" + source + ")", dict(op="prepare",layout="货架成品"))
-            self.assertEqual(result, {"ready": True})
+            self.assertTrue(result.get("ready"), result)
             self.assertEqual(page.inner_text("#value"), "UV:货架成品")
             self.assertTrue(page.locator("input").is_checked())
             self.assertEqual(page.locator("button").count(),1)
@@ -177,8 +187,8 @@ class VirtualRows(TestCase):
 
     def test_expand_page(self):
         source = Path("factory.js").read_text(encoding="utf8")
-        source = source.replace('if(cmd.op==="status")return info();',
-                                'if(cmd.op==="status"){await expandPage();return true;}')
+        source = source.replace('async function run(){',
+                                'async function run(){if(cmd.op==="read"){await expandPage();return true;}')
         source = source.replace("    const current=info();", "    return; const current=info();")
         with sync_playwright() as pw:
             browser = pw.chromium.launch(channel="msedge")
@@ -186,7 +196,7 @@ class VirtualRows(TestCase):
             page.set_content("""全部结果(244条)<div class="el-pagination__sizes">
                 <div class="el-select" onclick="document.querySelector('li').hidden=false">200条/页</div>
                 <li hidden class="el-select-dropdown__item" onclick="this.previousElementSibling.innerText=this.innerText;this.hidden=true">500条/页</li></div>""")
-            self.assertEqual(page.evaluate("(" + source + ")", dict(op="status")), True)
+            self.assertEqual(page.evaluate("(" + source + ")", dict(op="read")), True)
             self.assertEqual(page.inner_text(".el-select"), "500条/页")
             browser.close()
 
