@@ -276,11 +276,19 @@ class Window(QWidget):
         self.ht = table(
             ["编号", "时间", "状态", "批次号", "挂起原因", "类别", "张数", "方案"]
         )
-        # 时间和类别按内容自适应，新增列不挤压时间列换行。
-        for col in (1, 5):
-            self.ht.horizontalHeader().setSectionResizeMode(
-                col, QHeaderView.ResizeToContents
-            )
+        # 短列固定宽度避免随内容漂移，挂起原因和类别平分多余空间，批次号不再吞空白。
+        head = self.ht.horizontalHeader()
+        head.setDefaultAlignment(Qt.AlignLeft | Qt.AlignVCenter)
+        self.ht.setWordWrap(False)
+        for col, width in [(0, 54), (1, 176), (2, 74), (3, 100), (6, 58), (7, 84)]:
+            head.setSectionResizeMode(col, QHeaderView.Fixed)
+            self.ht.setColumnWidth(col, width)
+        for col in (4, 5):
+            head.setSectionResizeMode(col, QHeaderView.Stretch)
+        self.ht.horizontalHeaderItem(6).setTextAlignment(
+            Qt.AlignRight | Qt.AlignVCenter
+        )
+        self.ht.setStyleSheet("QTableWidget::item{padding:0 10px}")
         self.ht.cellDoubleClicked.connect(lambda *_: self.detail())
         hl.addWidget(self.ht)
         logs = page("详细日志")
@@ -631,6 +639,8 @@ class Window(QWidget):
                 for d in [json.loads(data)]
             ],
         )
+        for i in range(self.ht.rowCount()):
+            self.ht.item(i, 6).setTextAlignment(Qt.AlignRight | Qt.AlignVCenter)
 
     def refresh_days(self):
         today = datetime.now().strftime("%Y-%m-%d")

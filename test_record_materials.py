@@ -36,7 +36,8 @@ class Materials(TestCase):
 
 class Records(TestCase):
     def test_history_column(self):
-        from main import QApplication, Window
+        from main import QApplication, Qt, Window
+        from PySide6.QtWidgets import QHeaderView
 
         QApplication.instance() or QApplication([])
         now = datetime.now()
@@ -76,6 +77,13 @@ class Records(TestCase):
                 self.assertEqual([r[5] for r in rows], ["吸水皮革、双面格", "双面格", "—", "双面格"])
                 self.assertEqual([r[6] for r in rows], ["3", "1", "1", "1"])
                 self.assertEqual([r[7] for r in rows], ["生产"] * 4)
+                header = win.ht.horizontalHeader()
+                self.assertEqual(header.sectionResizeMode(1), QHeaderView.Fixed)
+                self.assertEqual(header.sectionResizeMode(5), QHeaderView.Stretch)
+                self.assertFalse(win.ht.wordWrap())
+                self.assertEqual(
+                    win.ht.item(0, 6).textAlignment(), int(Qt.AlignRight | Qt.AlignVCenter)
+                )
                 win.day.setCurrentIndex(win.day.findData(now.strftime("%Y-%m-%d")))
                 win.history()
                 self.assertEqual(win.ht.rowCount(), 2)
