@@ -579,27 +579,40 @@ class Worker(QThread):
 
     def show_batch_plan(self, batches, rules, results):
         self.batch_rows = {}
+        moved = {x.code for j, batch in batches if oil_rule(rules[j]) for x in batch}
         for i, rule in enumerate(rules):
             parts = [b for j, b in batches if j == i]
+            independent = oil_rule(rule)
+            found = results.get(i, [])
+            transferred = 0
+            if moved and not independent and rule.reason != "成品":
+                remaining = [x for x in found if x.code not in moved]
+                transferred = count(found) - count(remaining)
+                if transferred and not parts:
+                    counts = (len({x.order for x in remaining}), count(remaining))
+                    self.finished_rows.emit(i, [(rule.for_items(remaining).label, counts,
+                        f"已转独立批 {transferred} 张",
+                        f"原查询 {count(found)} 张，剩余 {count(remaining)} 张未入批")])
             if not parts:
                 continue
-            if i not in results:
-                # 防辣椒油单独成批用的是合成规则，没有查询行，只在日志里列出张数。
-                self.message.emit(
-                    f"{rule.label} 单独成批 {len(parts)} 批 · "
-                    + "、".join(str(count(b)) for b in parts)
-                )
-                continue
-            if not rule.morning and (rule.grouped_finished or len(parts) < 2):
+            if not rule.morning and (rule.grouped_finished or
+                    (len(parts) < 2 and not independent and not transferred)):
                 continue
             rows = []
-            total = count(results[i])
             planned = sum(map(count, parts))
+            if independent:
+                self.message.emit(f"防辣椒油单独成批 {len(parts)} 批 · "
+                                  + "、".join(str(count(b)) for b in parts))
+                note = f"防辣椒油独立计划 {planned} 张"
+            else:
+                note = f"查询 {count(found)} 张，计划 {planned} 张"
+                if transferred:
+                    note += f"，转防辣椒油独立批 {transferred} 张"
             for n, batch in enumerate(parts, 1):
                 name = rule.for_items(batch).label
                 counts = (len({x.order for x in batch}), count(batch))
                 rows.append((f"{name} · 第{n}/{len(parts)}批", counts, "已计划",
-                             f"查询 {total} 张，计划 {planned} 张，本批 {count(batch)} 张"))
+                             f"{note}，本批 {count(batch)} 张"))
                 self.batch_rows[id(batch)] = (i, n-1, rows)
             self.finished_rows.emit(i, rows.copy())
 

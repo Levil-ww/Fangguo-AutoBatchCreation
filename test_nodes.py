@@ -105,7 +105,7 @@ class Nodes(TestCase):
 
     def test_oil_keeps_order(self):
         rules = node_schedule([["13:00", "双面格,防辣椒油", "单件和多件"]])["13:00"]
-        items = (pieces("双面格", "单件", 10) + pieces("防辣椒油", "单件", 50, 100)
+        items = (pieces("双面格", "单件", 10) + pieces("防辣椒油", "单件", 51, 100)
                  + [Item("M", "M1", "单件", "双面格", "标准", 1, now),
                     Item("M", "M2", "单件", "防辣椒油", "标准", 1, now)])
         batches, waiting, skipped = plan(items, rules, now)
@@ -184,11 +184,13 @@ class Nodes(TestCase):
                     clock.now.return_value = now
                     w.execute("node", rules, 0, "", 60)
                 w.store.db.close()
-                self.assertEqual(win.results.rowCount(), 2)
+                self.assertEqual(win.results.rowCount(), 3)
                 self.assertEqual(
-                    [[win.results.item(i, j).text() for j in range(3)] for i in range(2)],
-                    [["单件 · 双面格,防辣椒油", "90", "90"],
-                     ["多件 · 防辣椒油", "25", "25"]])
+                    [[win.results.item(i, j).text() for j in range(3)] for i in range(3)],
+                    [["单件 · 双面格 · 第1/1批", "60", "60"],
+                     ["多件 · 防辣椒油", "0", "0"],
+                     ["单件和多件 · 防辣椒油 · 第1/1批", "55", "55"]])
+                self.assertEqual(win.results.item(2,3).text(), "已模拟")
                 w.erp.submit.assert_not_called()
             finally:
                 win.close()

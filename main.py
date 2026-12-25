@@ -377,6 +377,9 @@ class Window(QWidget):
             self.set_result(row, counts, status, detail)
 
     def show_finished_rows(self, index, entries):
+        # 防辣椒油独立批在查询完成后才确定，没有预建的表格行。
+        if index == len(self.row_ranges):
+            self.row_ranges.append(range(len(self.names), len(self.names)))
         span = self.row_ranges[index]
         delta = len(entries) - len(span)
         for _ in range(max(0, delta)):
