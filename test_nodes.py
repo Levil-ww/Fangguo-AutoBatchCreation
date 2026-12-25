@@ -51,12 +51,14 @@ class Nodes(TestCase):
                     for i in range(47)]
         w.erp.query.side_effect = query
         statuses = []
-        w.result.connect(lambda i, counts, status, detail: statuses.append(status))
+        w.finished_rows.connect(lambda i, rows: statuses.extend(rows))
         rules = node_schedule([["09:15", "双面格", "单件"]])["09:15"]
         with patch("worker.datetime") as clock:
             clock.now.return_value = t
             w.execute("node", rules, 0, "", 60)
-        self.assertIn("可参与 36 张 · 裁剪有图暂缓 11 张", statuses)
+        self.assertEqual(statuses[-1][1:3], ((36,36), "已模拟"))
+        self.assertIn("查询 47 张，计划 36 张", statuses[-1][3])
+        self.assertIn("裁剪有图暂缓至 10:30（11 张）", statuses[-1][3])
         self.assertEqual(w.simulated, {str(i) for i in range(11,47)})
         w.erp.submit.assert_not_called()
 
@@ -187,9 +189,9 @@ class Nodes(TestCase):
                 self.assertEqual(win.results.rowCount(), 3)
                 self.assertEqual(
                     [[win.results.item(i, j).text() for j in range(3)] for i in range(3)],
-                    [["单件 · 双面格 · 第1/1批", "60", "60"],
+                    [["单件 · 双面格", "60", "60"],
                      ["多件 · 防辣椒油", "0", "0"],
-                     ["单件和多件 · 防辣椒油 · 第1/1批", "55", "55"]])
+                     ["单件和多件 · 防辣椒油", "55", "55"]])
                 self.assertEqual(win.results.item(2,3).text(), "已模拟")
                 w.erp.submit.assert_not_called()
             finally:

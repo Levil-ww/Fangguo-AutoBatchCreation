@@ -77,8 +77,8 @@ class Categories(TestCase):
                     return [[win.results.item(i,j).text() for j in range(4)]
                             for i in range(win.results.rowCount())]
                 self.assertEqual(table_rows()[:2], [
-                    ["成品 · 防辣椒油、吸水皮革、双面格","98","98","通过"],
-                    ["成品 · 定制、有机硅","5","5","通过"]])
+                    ["成品 · 防辣椒油、吸水皮革、双面格","98","98","已模拟"],
+                    ["成品 · 定制、有机硅","5","5","已模拟"]])
                 self.assertEqual(table_rows()[2][3],"无匹配订单")
                 items = sample()[:98]
                 win.show_finished_rows(0,finished_display(rules[0],items,[items[:60],items[60:]]))
