@@ -700,12 +700,7 @@ class Window(QWidget):
                     s,
                     no,
                     d.get("materials") or material_summary(d.get("items") or []) or "—",
-                    d["rule"]["reason"]
-                    + (
-                        " · " + d["rule"]["batch_materials"]
-                        if d["rule"].get("batch_materials")
-                        else ""
-                    ),
+                    hang_reason(d["rule"].get("reason")) or "—",
                     d["total"],
                     d["layout"],
                 ]

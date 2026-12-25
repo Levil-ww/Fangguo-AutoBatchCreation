@@ -150,6 +150,12 @@ def reason_text(reason):
     return "、".join(PRODUCTION_KINDS) if reason == MIXED_KIND else reason
 
 
+def hang_reason(reason):
+    """建批记录只记挂起原因本身，材质归类别列。
+    兼容老记录里拼过材质的值，例如「成品·吸水皮革、双面格」取「·」前的部分。"""
+    return (reason or "").split("·")[0].strip()
+
+
 def upgrade_mixed_rules(rules):
     """按单多件分别合并独立的小量材质规则，保留停用项和其他组合。"""
     result = list(rules)
@@ -551,10 +557,12 @@ class Store:
         return parts
 
     def record(self, r, b, status="待核实", factory=None):
+        rule = asdict(r)
+        rule["reason"] = hang_reason(rule["reason"])
         data = json.dumps(
             dict(
                 factory=factory,
-                rule=asdict(r),
+                rule=rule,
                 layout=r.layout,
                 total=count(b),
                 materials=material_summary(b),

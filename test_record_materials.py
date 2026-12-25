@@ -33,6 +33,20 @@ class Materials(TestCase):
         (details,) = db.db.execute("select details from history").fetchone()
         self.assertEqual(json.loads(details)["materials"], "双面格、吸水皮革")
 
+    def test_reason_only_on_write(self):
+        db = Store(":memory:")
+        self.addCleanup(db.db.close)
+        finished = Rule(reason="成品", node=True, minimum=1)
+        batch = [item("1", "吸水皮革"), item("2", "双面格")]
+        db.record(finished.for_items(batch), batch)
+        strap = Rule(reason="成品·吸水皮革、双面格", materials="")
+        db.record(strap, [item("3", "吸水皮革")])
+        rows = db.db.execute("select details from history order by id").fetchall()
+        first, second = [json.loads(details)["rule"] for (details,) in rows]
+        self.assertEqual(first["reason"], "成品")
+        self.assertEqual(first["batch_materials"], "吸水皮革、双面格")
+        self.assertEqual(second["reason"], "成品")
+
 
 class Records(TestCase):
     def test_history_column(self):
@@ -76,6 +90,7 @@ class Records(TestCase):
                 self.assertEqual(win.ht.horizontalHeaderItem(5).text(), "挂起原因")
                 self.assertEqual(len(rows), len(win.records))
                 self.assertEqual([r[4] for r in rows], ["吸水皮革、双面格", "双面格", "—", "双面格"])
+                self.assertEqual([r[5] for r in rows], ["单件"] * 4)
                 self.assertEqual([r[6] for r in rows], ["3", "1", "1", "1"])
                 self.assertEqual([r[7] for r in rows], ["生产"] * 4)
                 header = win.ht.horizontalHeader()
@@ -111,6 +126,57 @@ class Records(TestCase):
                 self.assertEqual(win.ht.rowCount(), 2)
                 self.assertEqual([win.ht.item(i, 4).text() for i in range(2)],
                                  ["吸水皮革、双面格", "双面格"])
+            finally:
+                win.close()
+                win.store.db.close()
+
+    def test_reason_column(self):
+        from main import QApplication, Window
+
+        app = QApplication.instance() or QApplication([])
+        with TemporaryDirectory() as temp:
+            win = Window(Path(temp))
+            try:
+                cases = [
+                    ("成品", ["吸水皮革", "双面格"]),
+                    ("成品 · 吸水皮革、双面格", ["吸水皮革", "双面格"]),
+                    ("成品·吸水皮革、双面格", ["吸水皮革", "双面格"]),
+                    ("单件", ["双面格"]),
+                    ("多件", ["双面格"]),
+                    ("单件和多件", ["双面格"]),
+                    ("", ["双面格"]),
+                ]
+                for ts, (reason, materials) in enumerate(cases):
+                    data = dict(
+                        factory=None,
+                        rule=asdict(Rule(reason=reason)),
+                        layout="货架成品" if reason.startswith("成品") else "生产",
+                        total=len(materials),
+                        items=[asdict(item(str(i), m)) for i, m in enumerate(materials)],
+                    )
+                    win.store.db.execute(
+                        "insert into history(ts,status,batch,details) values(?,?,?,?)",
+                        (f"2021-01-01 09:0{ts}:00", "已核实", "",
+                         json.dumps(data, ensure_ascii=False, default=str)),
+                    )
+                win.store.db.commit()
+                win.day.setCurrentIndex(0)
+                win.history()
+                self.assertEqual(len(win.records), win.ht.rowCount())
+                reasons = [win.ht.item(i, 5).text() for i in range(win.ht.rowCount())]
+                self.assertEqual(
+                    reasons,
+                    ["—", "单件和多件", "多件", "单件", "成品", "成品", "成品"],
+                )
+                self.assertEqual(
+                    [win.ht.item(i, 4).text() for i in range(win.ht.rowCount())],
+                    ["双面格", "双面格", "双面格", "双面格", "吸水皮革、双面格",
+                     "吸水皮革、双面格", "吸水皮革、双面格"],
+                )
+                self.assertEqual(
+                    [win.ht.item(i, 7).text() for i in range(win.ht.rowCount())],
+                    ["生产", "生产", "生产", "生产", "货架成品", "货架成品", "货架成品"],
+                )
             finally:
                 win.close()
                 win.store.db.close()
