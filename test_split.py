@@ -9,7 +9,7 @@ NOW = datetime(2026,12,23,14)
 PROD = dict(订单号="O",条码="160730327801",挂起状态="多件",审核状态="未审核",单多="多件",
             商品类型="半成品",材质="双面格",颜色="定制",型号="定制",推送时间="2026-12-23 12:00:00",总件数="2")
 FIN = dict(PROD,条码="160730327802",挂起状态="成品",商品类型="成品")
-RULES = followup_rules([Rule(reason="多件",minimum=1),Rule(reason="成品")])
+RULES = followup_rules([Rule(reason="多件",minimum=1),Rule(reason="成品", minimum=1)])
 
 
 class Split(TestCase):

@@ -155,7 +155,8 @@ def upgrade_mixed_rules(rules):
 
 
 def followup_rules(rules):
-    """Resolve overlaps in the configured order before querying the ERP."""
+    """Resolve overlaps in the configured order before querying the ERP.
+    成品规则同样沿用配置的最低张数，建批下限与规则页显示一致。"""
     seen = set()
     result = []
     for r in rules:
@@ -171,8 +172,7 @@ def followup_rules(rules):
                 fresh.append(key[1])
         if fresh:
             result.append(replace(r, node=True, morning=False, colors="", finished_kind="",
-                                  materials="" if finished else ",".join(fresh),
-                                  minimum=1 if finished else r.minimum))
+                                  materials="" if finished else ",".join(fresh)))
     return result
 
 

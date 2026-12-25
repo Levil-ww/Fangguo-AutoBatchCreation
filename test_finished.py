@@ -88,6 +88,22 @@ class Finished(TestCase):
         )
         self.assertEqual([(x.order, x.ok) for x in self.e.query(self.r)], [("0", True)])
 
+    def test_finished_minimum(self):
+        # 成品规则的最低张数按配置生效：不足则等待，达到下限或过尾单截止立即建批。
+        now = datetime(2026, 12, 23, 14)
+        rule = followup_rules([Rule(reason="成品", minimum=20)])[0]
+        self.assertEqual(rule.minimum, 20)
+        few = [Item(str(i), str(i), "成品", "双面格", "标准", 1, now, kind="单件")
+               for i in range(5)]
+        batches, waiting, skipped = plan(few, [rule], now)
+        self.assertEqual((batches, len(waiting), skipped), ([], 5, []))
+        batches, waiting, _ = plan(few, [rule], now.replace(hour=17, minute=1))
+        self.assertEqual(([count(b) for _, b in batches], waiting), ([5], []))
+        more = few + [Item(f"x{i}", f"x{i}", "成品", "双面格", "标准", 1, now, kind="单件")
+                      for i in range(15)]
+        batches, waiting, _ = plan(more, [rule], now)
+        self.assertEqual(([count(b) for _, b in batches], waiting), ([20], []))
+
     def test_cross_rule_batch(self):
         now = datetime(2026, 12, 23, 13, 46)
         prod = Item("O", "A", "单件", "双面格", "", 1, now, ok=False, partial=True, order_total=2)

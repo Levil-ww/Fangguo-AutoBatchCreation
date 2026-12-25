@@ -52,7 +52,7 @@ class Followup(TestCase):
 
     def test_mix(self):
         now = datetime(2026,12,23,11)
-        rules = followup_rules([Rule(minimum=1),Rule(reason="成品")])
+        rules = followup_rules([Rule(minimum=1),Rule(reason="成品", minimum=1)])
         items = [Item(str(i),str(i),reason,mat,col,1,now,kind=kind)
             for i,(reason,mat,col,kind) in enumerate([
              ("单件","双面格","标准","单件"),("单件","双面格","定制","单件"),

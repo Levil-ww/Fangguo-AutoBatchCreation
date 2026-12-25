@@ -98,7 +98,7 @@ class Window(QWidget):
             legacy = self.store.get("rules", None)
             source = ([Rule(**d) for d in legacy] if legacy is not None else
                       [Rule(reason=k, materials=m) for m in ("吸水皮革", "双面格,防辣椒油")
-                       for k in ("单件", "多件")] + [Rule(reason="成品")] +
+                       for k in ("单件", "多件")] + [Rule(reason="成品", minimum=1)] +
                       [Rule(reason=k, materials=",".join(MIXED_MATERIALS), minimum=1)
                        for k in ("单件", "多件")])
             self.rules = followup_rules(source)
@@ -504,7 +504,9 @@ class Window(QWidget):
                 for r in self.rules
             ],
         )
-
+        for i in range(self.rt.rowCount()):
+            for j in range(self.rt.columnCount()):
+                self.rt.item(i, j).setTextAlignment(Qt.AlignCenter)
 
     def edit(self, action):
         if self.busy or self.schedule:
@@ -562,13 +564,11 @@ class Window(QWidget):
             save.setAutoDefault(False)
 
             def validate():
-                if (
-                    (reason.currentText() != "成品" and not mat.current)
-                    or minimum.value() > target.value()
-                ):
-                    QMessageBox.warning(
-                        d, "规则无效", "生产请选择材质，最低张数不得超过目标。"
-                    )
+                if reason.currentText() != "成品" and not mat.current:
+                    QMessageBox.warning(d, "规则无效", "生产请选择材质。")
+                    return
+                if minimum.value() > target.value():
+                    QMessageBox.warning(d, "规则无效", "最低张数不得超过目标。")
                     return
                 d.accept()
 
@@ -580,9 +580,6 @@ class Window(QWidget):
                 production = value != "成品"
                 f.setRowVisible(mat, production)
                 f.setRowVisible(sync, production)
-                minimum.setEnabled(production)
-                if not production:
-                    minimum.setValue(1)
 
             reason.currentTextChanged.connect(show_fields)
             show_fields(reason.currentText())

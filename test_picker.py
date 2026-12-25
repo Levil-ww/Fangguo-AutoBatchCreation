@@ -67,6 +67,62 @@ class TestPicker(unittest.TestCase):
                 w.close()
                 w.store.db.close()
 
+    def test_finished_minimum(self):
+        from PySide6.QtCore import Qt
+        from PySide6.QtWidgets import QSpinBox
+        from engine import Rule, Store, followup_rules
+
+        app = QApplication.instance() or QApplication([])
+        with tempfile.TemporaryDirectory() as path:
+            root = Path(path)
+            w = Window(root)
+            try:
+                w.rules = followup_rules([Rule(reason="成品", minimum=1)])
+                w.refresh()
+                w.rt.selectRow(0)
+                self.assertEqual(
+                    {w.rt.item(0, j).textAlignment() for j in range(8)},
+                    {int(Qt.AlignCenter)},
+                )
+                seen = []
+
+                def visit():
+                    d = app.activeModalWidget()
+                    if not d:
+                        return
+                    form = d.layout()
+                    minimum = next(
+                        spin for spin in d.findChildren(QSpinBox)
+                        if form.labelForField(spin).text() == "最低成批张数"
+                    )
+                    if not seen:
+                        seen.append(minimum.isEnabled())
+                        minimum.setValue(7)
+                        next(
+                            b for b in d.findChildren(QPushButton)
+                            if b.text() == "保存规则"
+                        ).click()
+                    else:
+                        seen.append(minimum.value())
+                        d.reject()
+
+                QTimer.singleShot(100, visit)
+                w.edit("修改")
+                self.assertEqual(seen, [True])
+                self.assertEqual(w.rules[0].minimum, 7)
+                self.assertEqual(w.rt.item(0, 5).text(), "7")
+                QTimer.singleShot(100, visit)
+                w.edit("修改")
+                self.assertEqual(seen, [True, 7])
+                db = Store(root / "jobs.db")
+                try:
+                    self.assertEqual(db.get("followup_rules", [])[0]["minimum"], 7)
+                finally:
+                    db.db.close()
+            finally:
+                w.close()
+                w.store.db.close()
+
     def test_cache_no_auto_requests(self):
         from PySide6.QtWidgets import QDialog, QWidget, QComboBox
         from worker import Worker

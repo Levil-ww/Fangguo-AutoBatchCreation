@@ -18,7 +18,7 @@ def sample():
 class Categories(TestCase):
     def test_groups(self):
         items = sample()
-        rules = followup_rules([Rule(reason="成品")])
+        rules = followup_rules([Rule(reason="成品", minimum=1)])
         batches, _, _ = plan(items, rules, datetime.now())
         self.assertEqual([len(b) for _, b in batches], [98,5])
         self.assertEqual({x.material for x in batches[0][1]}, {"吸水皮革","双面格","防辣椒油"})
@@ -41,7 +41,7 @@ class Categories(TestCase):
             worker.limits = {entries[0][0]: 30, entries[1][0]: 4}
             worker.reply.set()
         worker.quantities.connect(select)
-        worker.execute("run",followup_rules([Rule(reason="成品")]),0,"",60,choose=True)
+        worker.execute("run",followup_rules([Rule(reason="成品", minimum=1)]),0,"",60,choose=True)
         records = [json.loads(d) for d, in worker.store.db.execute("select details from history order by id")]
         self.assertEqual([d["total"] for d in records],[30,4])
         self.assertEqual(worker.erp.query.call_count,1)
@@ -57,7 +57,7 @@ class Categories(TestCase):
         with TemporaryDirectory() as temp:
             win = Window(Path(temp))
             try:
-                rules = followup_rules([Rule(reason="成品"), Rule(materials="吸水皮革")])
+                rules = followup_rules([Rule(reason="成品", minimum=1), Rule(materials="吸水皮革")])
                 win.reset_results("模拟", rules)
                 worker = Worker(None)
                 worker.store = Store(":memory:")
