@@ -133,6 +133,48 @@ class VirtualRows(TestCase):
                 self.assertEqual(page.locator("button").count(), 1)
             browser.close()
 
+    def test_layout_next_to_label(self):
+        source = Path("factory.js").read_text(encoding="utf8")
+        source = source.replace("    const current=info();", "    return; const current=info();")
+        source = source.replace("await verifySelection(true);", "")
+        with sync_playwright() as pw:
+            browser = pw.chromium.launch(channel="msedge")
+            page = browser.new_page()
+            page.set_content("""已选 0 条<div>
+                <button onclick="this.remove()">审核并生成批次</button>
+                <label><input type="checkbox" checked>排版方案：</label>
+                <button aria-haspopup="menu" onclick="document.querySelector('aside').hidden=false">生产</button>
+                <label>菲林排版方案：货架成品</label></div>
+                <aside hidden class="el-popper" onclick="document.querySelector('[aria-haspopup]').innerText=event.target.innerText;this.hidden=true">
+                <li>UV:货架成品</li><li>UV:生产</li></aside>""")
+            for layout in ("生产", "货架成品", "生产"):
+                result = page.evaluate("(" + source + ")", dict(op="prepare",layout=layout))
+                self.assertEqual(result, {"ready": True})
+                self.assertEqual(page.inner_text("[aria-haspopup]").removeprefix("UV:"),layout)
+                self.assertTrue(page.locator("aside").is_hidden())
+                self.assertEqual(page.locator("button").count(),2)
+            browser.close()
+
+    def test_layout_arrow_and_press(self):
+        source = Path("factory.js").read_text(encoding="utf8")
+        source = source.replace("    const current=info();", "    return; const current=info();")
+        source = source.replace("await verifySelection(true);", "")
+        with sync_playwright() as pw:
+            browser = pw.chromium.launch(channel="msedge")
+            page = browser.new_page()
+            page.set_content("""已选 0 条<div>
+                <button onclick="this.remove()">审核并生成批次</button>
+                <label><input type="checkbox" checked>排版方案：<span id="value">生产</span></label>
+                <i class="el-icon-arrow-down" onmousedown="document.querySelector('aside').hidden=false">⌄</i>
+                <label>菲林排版方案：<span>货架成品</span></label></div>
+                <aside hidden class="el-popper"><li onclick="document.querySelector('#value').innerText=this.innerText;this.parentElement.hidden=true">UV:货架成品</li></aside>""")
+            result = page.evaluate("(" + source + ")", dict(op="prepare",layout="货架成品"))
+            self.assertEqual(result, {"ready": True})
+            self.assertEqual(page.inner_text("#value"), "UV:货架成品")
+            self.assertTrue(page.locator("input").is_checked())
+            self.assertEqual(page.locator("button").count(),1)
+            browser.close()
+
     def test_expand_page(self):
         source = Path("factory.js").read_text(encoding="utf8")
         source = source.replace('if(cmd.op==="status")return info();',

@@ -325,8 +325,15 @@ async function fangguoPage(cmd) {
   }
   const layoutLabel=()=>one(all("label").filter(e=>/^排版方案/.test(text(e))),"排版方案不明确");
   const layoutName=e=>text(e).replace(/\s/g,"").replace(/^排版方案[:：]?/,"").replace(/^UV[:：]/i,"");
-  const layoutArea=label=>label.querySelector(".el-dropdown,.el-select,[aria-haspopup]")||
-    label.parentElement.querySelector("button") ? label : label.parentElement;
+  const layoutControl=".el-dropdown,.el-select,.el-select__wrapper,.el-dropdown-link,[aria-haspopup=menu],[role=combobox]";
+  const layoutValue=e=>["生产","货架成品"].includes(layoutName(e));
+  function layoutArea(label){
+    if(label.querySelector(layoutControl)||layoutValue(label))return label;
+    // 同行还有审核按钮和菲林方案，只认排版标签紧邻的方案控件。
+    const next=label.nextElementSibling;
+    if(!next||next.matches("label")||/菲林|审核|批次/.test(text(next)))return label;
+    return next.matches(layoutControl)||next.querySelector(layoutControl)||layoutValue(next)?next:label;
+  }
   const layoutMatches=label=>{
     const area=layoutArea(label);
     return [label,area,...all(".el-dropdown,.el-dropdown-link,.el-select__selected-item,[aria-haspopup],span",area)]
@@ -342,22 +349,44 @@ async function fangguoPage(cmd) {
     }
     if(layoutMatches(layoutLabel()))return;
     const current=layoutLabel(),area=layoutArea(current);
-    const selector=".el-select__wrapper,.el-dropdown-link,[aria-haspopup=menu],.el-tooltip__trigger,.el-dropdown,.el-select input,.el-icon-arrow-down,.el-icon";
-    const triggers=[...new Set([...all(selector,current),...all(selector,area)])]
-      .filter(e=>!e.closest("button") && !e.closest("label")?.innerText.includes("菲林"));
+    const selector=".el-select__wrapper,.el-dropdown-link,[aria-haspopup=menu],.el-tooltip__trigger,.el-dropdown,.el-select input,.el-icon-arrow-down,.el-icon,.el-select__caret";
+    const sibling=current.nextElementSibling;
+    const adjacent=sibling?.matches(".el-icon-arrow-down,.el-select__caret,.el-dropdown,.el-dropdown-link,[aria-haspopup=menu]") &&
+      !/菲林|审核|批次/.test(text(sibling)) ? [sibling] : [];
+    const triggers=[...new Set([...adjacent,...(area!==current?[area]:[]),...all(selector,area),
+      ...all("span,div,a",area).filter(layoutValue)])]
+      .filter(e=>{
+        const button=e.closest("button");
+        return (!button||(!button.disabled&&layoutValue(button))) &&
+          !e.closest("label")?.innerText.includes("菲林");
+      });
     if(!triggers.length)fail("找不到排版方案下拉按钮，目标："+cmd.layout);
     const menu=".el-popper,.el-dropdown-menu,.el-select-dropdown,[role=menu],[role=listbox],.el-popover";
     const options=()=>all(".el-dropdown-menu__item,.el-select-dropdown__item,[role=menuitem],[role=option],li,"+
       menu.split(",").map(q=>q+" :is(span,div,a)").join(","))
       .filter(e=>!e.closest("button,.virtual-table-row-tr") && layoutName(e)===cmd.layout);
-    for(const trigger of triggers.slice(0,5)){
+    const mouse=(el,type)=>{
+      guard();
+      const box=el.getBoundingClientRect();
+      const EventType=type.startsWith("pointer")?PointerEvent:MouseEvent;
+      el.dispatchEvent(new EventType(type,{view:window,bubbles:!type.endsWith("enter"),
+        cancelable:true,clientX:box.x+box.width/2,clientY:box.y+box.height/2,
+        pointerType:"mouse",buttons:type.endsWith("down")?1:0}));
+    };
+    for(const trigger of triggers.slice(0,8)){
       if(!trigger.isConnected)continue;
-      trigger.dispatchEvent(new MouseEvent("mouseover",{bubbles:true}));
-      trigger.dispatchEvent(new MouseEvent("mouseenter"));
+      for(const type of ["pointerover","pointerenter","mouseover","mouseenter","mousemove"])mouse(trigger,type);
       await sleep(420);
       if(!options().length && trigger.getAttribute("aria-expanded")!=="true"){
-        click(trigger);
-        await sleep(550);
+        for(const type of ["pointerdown","mousedown","pointerup","mouseup"])mouse(trigger,type);
+        await sleep(250);
+        if(!options().length && trigger.isConnected && trigger.getAttribute("aria-expanded")!=="true"){
+          // 方案文字可能嵌在复选框的 label 内，阻止点击文字连带取消排版。
+          const preventToggle=e=>e.preventDefault();
+          if(current.contains(trigger))trigger.addEventListener("click",preventToggle,{once:true});
+          try{click(trigger)}finally{trigger.removeEventListener("click",preventToggle)}
+        }
+        await sleep(650);
       }
       const visible=options();
       const targets=visible.filter(e=>!visible.some(x=>x!==e&&e.contains(x)));
@@ -370,7 +399,8 @@ async function fangguoPage(cmd) {
       }
     }
     const names=all(menu).map(e=>text(e).slice(0,80)).join("、");
-    fail("无法选择排版方案："+cmd.layout+"，可见菜单："+(names||"未展开"));
+    const controls=triggers.map(e=>e.tagName+"."+String(e.className).slice(0,55)).join("、");
+    fail("无法选择排版方案："+cmd.layout+"，可见菜单："+(names||"未展开")+"，控件："+controls);
   }
   async function verifySelection(pick=false){
     guard();
