@@ -66,18 +66,52 @@ class Browser(QWebEngineView):
             return error("请在「方果 ERP」内登录并进入订单审核")
         if not self.loaded:
             return error("审核页面加载中")
-        key = "fg" + uuid.uuid4().hex
         seq = self.seq
-        if rendering:
-            self.refresh_frame()
+        if not rendering:
+            # Read-only checks return directly. A hidden renderer gets one
+            # wake-up within the original deadline if the callback stalls.
+            script = "JSON.stringify((" + self.script + ")(" + json.dumps(cmd) + "))"
+            pending = True
+
+            def status_ready(value):
+                nonlocal pending
+                if not pending:
+                    return
+                pending = False
+                if self.closed or seq != self.seq:
+                    return error("审核页已切换")
+                if value is None:
+                    return error("审核页状态未响应，已重试一次")
+                try:
+                    value = json.loads(value)
+                except (TypeError, ValueError):
+                    return error("审核页状态读取失败")
+                if not isinstance(value, dict):
+                    return error("审核页状态读取失败")
+                restore()
+                answer.put(value)
+
+            def retry_status():
+                nonlocal rendering
+                if not pending or self.closed or seq != self.seq or time.time() * 1000 >= cmd["expires"]:
+                    return
+                rendering = True
+                self.refresh_frame()
+                self.page().runJavaScript(script, 1, status_ready)
+                QTimer.singleShot(4600, lambda: status_ready(None) if pending else None)
+
+            self.page().runJavaScript(script, 1, status_ready)
+            QTimer.singleShot(1800, retry_status)
+            return
+        key = "fg" + uuid.uuid4().hex
+        self.refresh_frame()
 
         def poll():
             if self.closed or seq != self.seq:
                 return error("审核页已切换，请重新确认")
             if time.time() * 1000 > cmd["expires"]:
                 return error("内置网页响应超时")
-            if rendering:
-                self.refresh_frame()
+            self.refresh_frame()
             self.page().runJavaScript(f"globalThis.{key} || ''", 1, receive)
 
         def receive(value):
@@ -94,11 +128,11 @@ class Browser(QWebEngineView):
                 error("网页结果无效")
 
         self.page().runJavaScript(
-            "("
+            "Promise.resolve(("
             + self.script
             + ")("
             + json.dumps(cmd)
-            + ").then(x=>globalThis."
+            + ")).then(x=>globalThis."
             + key
             + "=JSON.stringify(x)).catch(()=>globalThis."
             + key
