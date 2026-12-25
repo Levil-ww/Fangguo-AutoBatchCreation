@@ -13,6 +13,17 @@ def singles(material, n):
 
 
 class Morning(TestCase):
+    def test_standard_only_and_layout(self):
+        from dataclasses import replace
+        from engine import Rule, MIXED_KIND
+        rules = morning_rules()
+        custom = [replace(singles(m, 1)[0], color="定制", model="定制尺寸")
+                  for m in ("吸水皮革", "双面格", "防辣椒油")]
+        self.assertEqual(plan(custom, rules, now)[0], [])
+        self.assertEqual([r.layout for r in rules], ["生产", "生产", "货架成品", "货架成品"])
+        for kind in ("单件", "多件", MIXED_KIND):
+            self.assertEqual(Rule(reason=kind).layout, "生产")
+
     def test_morning_threshold(self):
         w = Worker(None)
         w.store = Store(":memory:")
