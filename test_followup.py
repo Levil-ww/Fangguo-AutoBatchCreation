@@ -61,6 +61,53 @@ class Followup(TestCase):
         self.assertEqual([(i,len(b)) for i,b in batches],[(0,2),(1,2)])
         self.assertFalse(waiting or skipped)
 
+    def test_chili_threshold(self):
+        from unittest.mock import Mock
+        from worker import Worker
+        from engine import Store
+        now = datetime.now()
+        def run(singles, multiples, manual=False, blocked=0):
+            w = Worker(None)
+            w.store = Store(":memory:")
+            self.addCleanup(w.store.db.close)
+            w.erp = Mock()
+            w.simulated = {f"单件-{i}" for i in range(blocked)}
+            entries = []
+            def select(rows):
+                entries.extend(rows)
+                w.limits = {i:n for i,_,n in rows}
+                w.reply.set()
+            w.quantities.connect(select)
+            def query(r, rows):
+                n = singles if r.reason == "单件" else multiples
+                data = [Item(f"{r.reason}-{i if r.reason == '单件' else i//2}",
+                             f"{r.reason}-{i}", r.reason, "防辣椒油", "标准", 1, now)
+                        for i in range(n)]
+                data += [Item("grid-"+r.reason,"G"+r.reason,r.reason,"双面格","标准",1,now)]
+                w.erp.counts = (len(data),len(data))
+                return data
+            w.erp.query.side_effect = query
+            rules = followup_rules([Rule(reason=k, materials="双面格,防辣椒油", minimum=1)
+                                    for k in ("单件","多件")])
+            w.execute("run" if manual else "node",rules,0,"",60,choose=manual)
+            calls = [c.args[:2] for c in w.erp.prepare.call_args_list]
+            codes = [x.code for _,batch in calls for x in batch]
+            self.assertEqual(len(set(codes)),singles+multiples+2-blocked)
+            self.assertEqual(len(set(codes)),len(codes))
+            w.erp.submit.assert_not_called()
+            return [(r.reason,len(b)) for r,b in calls if r.materials == "防辣椒油"],entries
+
+        self.assertEqual(run(20,30)[0],[])
+        self.assertEqual(run(21,30,blocked=1)[0],[])
+        self.assertEqual(run(21,30)[0],[("单件和多件",51)])
+        special,entries = run(30,50,manual=True)
+        self.assertEqual(special,[("单件和多件",80)])
+        self.assertIn(("单件和多件 · 防辣椒油",80),[(label,n) for _,label,n in entries])
+        self.assertEqual(run(51,0)[0],[("单件",51)])
+        self.assertEqual(run(0,52)[0],[("多件",52)])
+        large,_ = run(57,60)
+        self.assertEqual(sorted(n for _,n in large),[58,59])
+
     def test_optional_material(self):
         import json
         from unittest.mock import Mock
