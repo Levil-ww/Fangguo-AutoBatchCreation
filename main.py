@@ -159,7 +159,7 @@ class Window(QWidget):
         self.scope_label = QLabel("请在软件内登录方果并选择推单日期")
         self.scope_label.setStyleSheet("color:#124e8d;font-weight:bold")
         self.worker.display.connect(self.scope_label.setText)
-        row(home, self.scope_label, None, button("查看审核页", self.open_factory))
+
         self.mode = combo(["模拟运行", "半自动 · 逐批确认", "全自动 · 直接提交"])
         self.trigger = combo(["手动执行", "间隔循环", "每日定时", "班次时间表"])
         self.minimum_orders = spin(self.store.get("morning_orders", 30))
@@ -167,26 +167,13 @@ class Window(QWidget):
         self.interval = spin(self.store.get("interval", 5), 1440)
         self.times = QLineEdit(self.store.get("times", "09:00,12:00,17:00"))
         self.urgent = spin(self.store.get("urgent", 60), 1440)
-        row(
-            home,
-            "运行方式",
-            self.mode,
-            "触发方式",
-            self.trigger,
-            "急单阈值（分钟）",
-            self.urgent,
-            None,
-        )
-        row(home, "循环间隔（分钟）", self.interval, "每日时间", self.times, "早班起建单数", self.minimum_orders)
         self.key = QLineEdit()
         self.key.textChanged.connect(lambda: self.apistate.setText("API · 未测试"))
         self.key.setEchoMode(QLineEdit.Password)
-        self.key.setPlaceholderText("工厂 API Key  ·  仅开启启动提交时加密保存")
+        self.key.setPlaceholderText("填写工厂 API Key，普通模拟可留空")
         self.boot = button("", self.configure_boot)
         self.boot_label()
-        row(home, "当前班次", button("按时间执行", self.morning), self.boot,
-            button("后续节点（模拟）", self.edit_nodes), "08:30 前检测早班，之后按节点运行", None)
-        row(home, "官方接口", self.key, button("只读测试", lambda: self.start("test")))
+        self.build_settings(home)
         row(
             home,
             button("执行 / 启动调度", self.begin, True),
@@ -199,7 +186,7 @@ class Window(QWidget):
         self.caption = QLabel("本轮查询结果")
         self.caption.setStyleSheet("font-size:16px;font-weight:bold")
         row(home, self.caption, None, self.stats, button("复制表格", self.copy_results))
-        self.results = table(["规则", "订单数", "张数（条码）", "结果"])
+        self.results = table(["规则", "计划订单数", "计划张数", "执行状态"])
         self.results.verticalHeader().hide()
         self.results.horizontalHeader().setSectionResizeMode(0, QHeaderView.Stretch)
         for col, width in [(1, 135), (2, 135), (3, 230)]:
@@ -212,8 +199,10 @@ class Window(QWidget):
         )
         self.summary.setWordWrap(True)
         home.addWidget(self.summary)
-        self.note = QLabel("点击结果行查看详情。未获取表示查询未完成。")
-        self.note.setWordWrap(True)
+        self.note = QPlainTextEdit()
+        self.note.setReadOnly(True)
+        self.note.setMaximumHeight(94)
+        self.note.setPlaceholderText("点击结果行查看查询总数、暂缓和缺件原因")
         home.addWidget(self.note)
         self.console = QPlainTextEdit()
         self.console.setReadOnly(True)
@@ -301,7 +290,7 @@ class Window(QWidget):
         )
         logs.addWidget(self.console)
         self.results.cellClicked.connect(
-            lambda i, j: self.note.setText(self.results.item(i, 3).toolTip())
+            lambda i, j: self.note.setPlainText(self.results.item(i, 3).toolTip())
         )
         self.refresh()
         self.history()
@@ -314,9 +303,95 @@ class Window(QWidget):
         self.timer.timeout.connect(self.tick)
         self.timer.start(1000)
 
+    def build_settings(self, home):
+        panel = QFrame()
+        panel.setObjectName("settings")
+        panel.setStyleSheet("""
+            QFrame#settings {background:white;border:1px solid #d6e2ef;border-radius:10px}
+            QLabel {background:transparent;color:#415670}
+            QLabel#section {color:#174b87;font-weight:bold}
+            QLabel#hint {color:#546a84}
+            QPushButton {background:#f4f8ff;color:#16559e;padding:6px 12px}
+            QLineEdit,QSpinBox,QComboBox {padding:6px 10px}
+            QComboBox::drop-down {border:none;width:24px}
+            QSpinBox::up-button,QSpinBox::down-button {border:none;width:20px;margin:1px;background:#edf4fc}
+            QLineEdit:focus,QSpinBox:focus,QComboBox:focus {border-color:#2871d1}
+        """)
+        home.addWidget(panel)
+        grid = QGridLayout(panel)
+        grid.setContentsMargins(16, 10, 16, 12)
+        grid.setSpacing(8)
+        grid.addWidget(self.scope_label, 0, 0, 1, 2)
+        grid.addWidget(button("查看审核页", self.open_factory), 0, 2)
+        divider = QFrame()
+        divider.setFixedHeight(1)
+        divider.setStyleSheet("background:#e3ebf5")
+        grid.addWidget(divider, 1, 0, 1, 3)
+
+        def section(index, title, *fields, action=None):
+            label = QLabel(title)
+            label.setObjectName("section")
+            grid.addWidget(label, index, 0)
+            line = QHBoxLayout()
+            line.setSpacing(10)
+            for field in fields:
+                line.addWidget(QLabel(field) if isinstance(field, str) else field)
+            if action is None:
+                line.addStretch()
+            else:
+                grid.addWidget(action, index, 2)
+            grid.addLayout(line, index, 1, 1, 2 if action is None else 1)
+
+        # Qt drops native arrows when the subcontrols have custom borders.
+        for field in (self.mode, self.trigger, self.urgent, self.interval, self.minimum_orders):
+            icons = QVBoxLayout(field)
+            icons.setContentsMargins(0, 1, 1, 1)
+            icons.setSpacing(0)
+            for mark in ("▾",) if isinstance(field, QComboBox) else ("+", "−"):
+                icon = QLabel(mark)
+                icon.setFixedWidth(21)
+                icon.setAlignment(Qt.AlignCenter)
+                icon.setAttribute(Qt.WA_TransparentForMouseEvents)
+                icon.setStyleSheet("font: bold 12px 'Segoe UI';color:#39669b")
+                icons.addWidget(icon, 1, Qt.AlignRight)
+
+        self.urgent.setSuffix(" 分钟")
+        self.interval.setSuffix(" 分钟")
+        self.minimum_orders.setSuffix(" 单")
+        mode_hint = QLabel()
+        mode_hint.setObjectName("hint")
+        def describe_mode(index):
+            mode_hint.setText(("只预览结果，不提交审核", "每批确认后真实提交", "自动真实提交，无需逐批确认")[index])
+            mode_hint.setStyleSheet("color:#b54708" if index else "color:#08755d")
+
+        self.mode.currentIndexChanged.connect(describe_mode)
+        describe_mode(self.mode.currentIndex())
+        section(2, "运行方式", self.mode, mode_hint, "急单阈值", self.urgent)
+        self.urgent.setToolTip("距截止时间不足设定分钟数的订单优先处理")
+        hint = QLabel()
+        hint.setObjectName("hint")
+        self.times.setMinimumWidth(210)
+        def describe_trigger(index):
+            self.interval.setVisible(index == 1)
+            self.times.setVisible(index == 2)
+            hint.setText(("点击执行后运行一次", "首次立即运行，之后按间隔重复",
+                          "多个时间用英文逗号分隔，如 09:00,17:00", "按早班条件和后续时间点执行，仅今天有效")[index])
+
+        self.trigger.currentIndexChanged.connect(describe_trigger)
+        section(3, "触发方式", self.trigger, self.interval, self.times, hint)
+        describe_trigger(self.trigger.currentIndex())
+        current = button("按当前时间执行", self.morning)
+        current.setToolTip("08:30 前执行早班检查，之后按上方触发方式执行")
+        section(4, "班次设置", "08:30 前满", self.minimum_orders, "触发早班", current,
+                button("设置后续模拟时间", self.edit_nodes), self.boot)
+        self.boot.setToolTip("开启后加密保存密钥，下次启动并登录对应工厂后按时间表模拟")
+        self.key.setMaximumWidth(500)
+        section(5, "官方接口", self.key, "真实提交和启动时自动模拟需填写",
+                action=button("只读测试", lambda: self.start("test")))
+
     def boot_label(self):
         factory = self.store.get("boot_factory", "")
-        self.boot.setText(f"关闭启动自动模拟（工厂 {factory}）" if factory else "开启启动自动模拟")
+        self.boot.setText(f"关闭自动模拟（工厂 {factory}）" if factory else "开启自动模拟（启动时）")
 
     def configure_boot(self):
         if self.busy or self.schedule:
@@ -383,7 +458,7 @@ class Window(QWidget):
         self.results.setRowCount(len(self.names))
         for i in range(len(self.names)):
             self.set_result(i, None, "待查询", "")
-        self.note.setText("点击结果行查看详情。未获取表示查询未完成。")
+        self.note.setPlainText("数量按本轮最终计划统计。点击行查看查询总数和未入批原因。")
 
     def query_result(self, index, counts, status, detail):
         for row in self.row_ranges[index]:
@@ -421,11 +496,12 @@ class Window(QWidget):
         ]
         color = (
             "#087651"
-            if status == "通过"
+            if status in ("通过", "已模拟", "已核实")
             else (
                 "#ad430b"
                 if status.endswith("超时")
                 or "暂缓" in status
+                or "缺件" in status
                 or "核实" in status
                 or "未读全" in status
                 or "异常" in status
@@ -445,13 +521,13 @@ class Window(QWidget):
             self.results.setItem(i, j, item)
 
     def copy_results(self):
-        lines = [["规则", "订单数", "张数（条码）", "结果"]]
+        lines = [["规则", "计划订单数", "计划张数", "执行状态"]]
         for i in range(self.results.rowCount()):
             lines.append([self.results.item(i, j).text() for j in range(4)])
         QApplication.clipboard().setText(
             "\n".join("\t".join(" ".join(c.split()) for c in line) for line in lines)
         )
-        self.note.setText(f"已复制 {len(lines)-1} 条规则及表头，可直接粘贴到 Excel。")
+        self.note.setPlainText(f"已复制 {len(lines)-1} 条规则及表头，可直接粘贴到 Excel。")
 
     def on_tab(self, i):
         if i == self.factory_tab and self.browser is None:
@@ -1011,7 +1087,9 @@ class Window(QWidget):
                 for i in range(self.results.rowCount()):
                     if self.results.item(i, 3).text() in ("待查询", "查询中", "核对中"):
                         self.set_result(i, None, "未完成", "任务提前中止")
-                self.summary.setText("本轮已中止，已计划的批次尚未执行，请查看详细日志。")
+                    elif self.results.item(i, 3).text() == "已计划":
+                        self.results.item(i, 3).setText("未执行")
+                self.summary.setText("本轮已中止，已完成的批次保留原状态。请查看异常行和详细日志。")
             self.stop()
             self.log("本轮已停止，请按上方具体提示处理。")
             QApplication.alert(self)
