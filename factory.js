@@ -334,7 +334,8 @@ function fangguoPage(cmd) {
     if(!next||next.matches("label")||/菲林|审核|批次/.test(text(next)))return label;
     return next.matches(layoutControl)||next.querySelector(layoutControl)||layoutValue(next)?next:label;
   }
-  const layoutMenu=".el-popper,.el-dropdown-menu,.el-select-dropdown,[role=menu],[role=listbox],.el-popover,[role=option],[role=menuitem],.el-dropdown-menu__item,.el-select-dropdown__item";
+  // 排版方案是站点自绘的 CSS Module 下拉（div.drop-down___hash 内为 p 行），也要算作菜单容器。
+  const layoutMenu=".el-popper,.el-dropdown-menu,.el-select-dropdown,[role=menu],[role=listbox],.el-popover,[role=option],[role=menuitem],.el-dropdown-menu__item,.el-select-dropdown__item,[class*=drop-down]";
   function currentLayout(label){
     const area=layoutArea(label);
     // Only the displayed value counts. The menu may be mounted inside the trigger.
@@ -376,7 +377,7 @@ function fangguoPage(cmd) {
     if(!triggers.length)fail("找不到排版方案下拉按钮，目标："+cmd.layout);
     const menu=layoutMenu;
     const options=()=>all(".el-dropdown-menu__item,.el-select-dropdown__item,[role=menuitem],[role=option],li,"+
-      menu.split(",").map(q=>q+" :is(span,div,a)").join(","))
+      menu.split(",").map(q=>q+" :is(span,div,a,p)").join(","))
       .filter(e=>!e.closest("button,.virtual-table-row-tr,.el-icon-edit,[role=button][aria-label=编辑]") && layoutName(e)===cmd.layout);
     const mouse=(el,type)=>{
       guard();
