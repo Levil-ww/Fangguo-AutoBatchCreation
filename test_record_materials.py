@@ -72,13 +72,14 @@ class Records(TestCase):
                     for i in range(win.ht.rowCount())
                 ]
                 self.assertEqual(win.ht.columnCount(), 8)
-                self.assertEqual(win.ht.horizontalHeaderItem(5).text(), "类别")
+                self.assertEqual(win.ht.horizontalHeaderItem(4).text(), "类别")
+                self.assertEqual(win.ht.horizontalHeaderItem(5).text(), "挂起原因")
                 self.assertEqual(len(rows), len(win.records))
-                self.assertEqual([r[5] for r in rows], ["吸水皮革、双面格", "双面格", "—", "双面格"])
+                self.assertEqual([r[4] for r in rows], ["吸水皮革、双面格", "双面格", "—", "双面格"])
                 self.assertEqual([r[6] for r in rows], ["3", "1", "1", "1"])
                 self.assertEqual([r[7] for r in rows], ["生产"] * 4)
                 header = win.ht.horizontalHeader()
-                self.assertEqual(header.sectionResizeMode(5), QHeaderView.Fixed)
+                self.assertEqual(header.sectionResizeMode(4), QHeaderView.Fixed)
                 self.assertFalse(win.ht.wordWrap())
                 self.assertEqual(header.defaultAlignment(), int(Qt.AlignCenter))
                 self.assertEqual(
@@ -104,11 +105,11 @@ class Records(TestCase):
                 self.assertEqual(
                     sum(win.ht.columnWidth(j) for j in range(8)), win.ht.viewport().width()
                 )
-                self.assertGreaterEqual(win.ht.columnWidth(5), 200)
+                self.assertGreaterEqual(win.ht.columnWidth(4), 200)
                 win.day.setCurrentIndex(win.day.findData(now.strftime("%Y-%m-%d")))
                 win.history()
                 self.assertEqual(win.ht.rowCount(), 2)
-                self.assertEqual([win.ht.item(i, 5).text() for i in range(2)],
+                self.assertEqual([win.ht.item(i, 4).text() for i in range(2)],
                                  ["吸水皮革、双面格", "双面格"])
             finally:
                 win.close()

@@ -85,8 +85,8 @@ def confirm(parent, title, desc):
 
 class Window(QWidget):
     # 建批记录列宽：8 列全按权重铺满 viewport，短列保底宽度避免时间等被截断。
-    HISTORY_WEIGHTS = {0: 0.45, 1: 1.1, 2: 0.5, 3: 0.9, 4: 0.9, 5: 1.3, 6: 0.45, 7: 0.55}
-    HISTORY_MIN = {0: 60, 1: 172, 2: 70, 3: 88, 4: 80, 5: 90, 6: 58, 7: 80}
+    HISTORY_WEIGHTS = {0: 0.45, 1: 1.1, 2: 0.5, 3: 0.9, 4: 1.3, 5: 0.9, 6: 0.45, 7: 0.55}
+    HISTORY_MIN = {0: 60, 1: 172, 2: 70, 3: 88, 4: 90, 5: 80, 6: 58, 7: 80}
 
     def __init__(self, root):
         super().__init__()
@@ -278,9 +278,9 @@ class Window(QWidget):
             button("确认未创建并解除锁定", lambda: self.resolve(False)),
         )
         self.ht = table(
-            ["编号", "时间", "状态", "批次号", "挂起原因", "类别", "张数", "方案"]
+            ["编号", "时间", "状态", "批次号", "类别", "挂起原因", "张数", "方案"]
         )
-        # 短列固定宽度，批次号/挂起原因/类别按 1:1:1.4 分摊剩余宽度，单列有上限。
+        # 列宽按权重铺满，短列有保底宽度。
         self.ht.horizontalHeader().setSectionResizeMode(QHeaderView.Fixed)
         self.ht.horizontalHeader().setDefaultAlignment(Qt.AlignCenter)
         self.ht.setWordWrap(False)
@@ -655,13 +655,13 @@ class Window(QWidget):
                     t,
                     s,
                     no,
+                    d.get("materials") or material_summary(d.get("items") or []) or "—",
                     d["rule"]["reason"]
                     + (
                         " · " + d["rule"]["batch_materials"]
                         if d["rule"].get("batch_materials")
                         else ""
                     ),
-                    d.get("materials") or material_summary(d.get("items") or []) or "—",
                     d["total"],
                     d["layout"],
                 ]
