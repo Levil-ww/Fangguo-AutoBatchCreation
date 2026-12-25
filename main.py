@@ -273,7 +273,14 @@ class Window(QWidget):
             button("核实已创建", lambda: self.resolve(True)),
             button("确认未创建并解除锁定", lambda: self.resolve(False)),
         )
-        self.ht = table(["编号", "时间", "状态", "批次号", "挂起原因", "张数", "方案"])
+        self.ht = table(
+            ["编号", "时间", "状态", "批次号", "挂起原因", "类别", "张数", "方案"]
+        )
+        # 时间和类别按内容自适应，新增列不挤压时间列换行。
+        for col in (1, 5):
+            self.ht.horizontalHeader().setSectionResizeMode(
+                col, QHeaderView.ResizeToContents
+            )
         self.ht.cellDoubleClicked.connect(lambda *_: self.detail())
         hl.addWidget(self.ht)
         logs = page("详细日志")
@@ -605,7 +612,21 @@ class Window(QWidget):
         fill(
             self.ht,
             [
-                [seq, t, s, no, d["rule"]["reason"] + (" · " + d["rule"]["batch_materials"] if d["rule"].get("batch_materials") else ""), d["total"], d["layout"]]
+                [
+                    seq,
+                    t,
+                    s,
+                    no,
+                    d["rule"]["reason"]
+                    + (
+                        " · " + d["rule"]["batch_materials"]
+                        if d["rule"].get("batch_materials")
+                        else ""
+                    ),
+                    d.get("materials") or material_summary(d.get("items") or []) or "—",
+                    d["total"],
+                    d["layout"],
+                ]
                 for _, t, s, no, data, seq in self.records
                 for d in [json.loads(data)]
             ],

@@ -277,6 +277,12 @@ def count(batch):
     return sum(i.qty for i in batch)
 
 
+def material_summary(batch):
+    """批次明细的材质，按出现顺序去重，用于记录页的「类别」列。缺材质时返回空串。"""
+    names = [x.get("material") if isinstance(x, dict) else x.material for x in batch]
+    return "、".join(dict.fromkeys(n for n in names if n))
+
+
 def multi_batches(groups, target):
     """按优先级整单分配，超限时尽量均分，单笔超大的订单独立成批。"""
     sizes = [count(g) for g in groups]
@@ -530,6 +536,7 @@ class Store:
                 rule=asdict(r),
                 layout=r.layout,
                 total=count(b),
+                materials=material_summary(b),
                 items=list(map(asdict, b)),
             ),
             ensure_ascii=False,
