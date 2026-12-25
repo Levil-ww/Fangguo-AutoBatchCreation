@@ -39,7 +39,7 @@ class Records(TestCase):
         from main import QApplication, Qt, Window
         from PySide6.QtWidgets import QHeaderView
 
-        QApplication.instance() or QApplication([])
+        app = QApplication.instance() or QApplication([])
         now = datetime.now()
         with TemporaryDirectory() as temp:
             win = Window(Path(temp))
@@ -78,12 +78,21 @@ class Records(TestCase):
                 self.assertEqual([r[6] for r in rows], ["3", "1", "1", "1"])
                 self.assertEqual([r[7] for r in rows], ["生产"] * 4)
                 header = win.ht.horizontalHeader()
-                self.assertEqual(header.sectionResizeMode(1), QHeaderView.Fixed)
-                self.assertEqual(header.sectionResizeMode(5), QHeaderView.Stretch)
+                self.assertEqual(header.sectionResizeMode(5), QHeaderView.Fixed)
                 self.assertFalse(win.ht.wordWrap())
+                self.assertEqual(header.defaultAlignment(), int(Qt.AlignCenter))
                 self.assertEqual(
                     win.ht.item(0, 6).textAlignment(), int(Qt.AlignRight | Qt.AlignVCenter)
                 )
+                win.resize(1170, 760)
+                win.tabs.setCurrentIndex(
+                    next(i for i in range(win.tabs.count()) if win.tabs.tabText(i) == "建批记录")
+                )
+                win.show()
+                app.processEvents()
+                widths = [win.ht.columnWidth(j) for j in range(win.ht.columnCount())]
+                self.assertLessEqual(max(widths), 3 * min(widths))
+                self.assertGreaterEqual(widths[5], 200)
                 win.day.setCurrentIndex(win.day.findData(now.strftime("%Y-%m-%d")))
                 win.history()
                 self.assertEqual(win.ht.rowCount(), 2)

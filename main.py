@@ -1,7 +1,7 @@
 import sys, os, re
 from pathlib import Path
 from PySide6.QtWidgets import *
-from PySide6.QtCore import Qt, QTimer, QTime, QLockFile
+from PySide6.QtCore import Qt, QTimer, QTime, QLockFile, QEvent
 from engine import *
 from worker import Worker
 from rule_picker import ChoiceButton, RuleSync
@@ -84,6 +84,11 @@ def confirm(parent, title, desc):
 
 
 class Window(QWidget):
+    # 建批记录列宽：短列固定，批次号/挂起原因/类别按 1:1:1.4 分摊，单列不超过上限。
+    HISTORY_FIXED = {0: 80, 1: 176, 2: 80, 6: 80, 7: 90}
+    HISTORY_SHARES = {3: 1.0, 4: 1.0, 5: 1.4}
+    HISTORY_CAP = 240
+
     def __init__(self, root):
         super().__init__()
         self.setWindowTitle("方果自动建批  ·  工厂端    0.4.13  内置版")
@@ -276,19 +281,13 @@ class Window(QWidget):
         self.ht = table(
             ["编号", "时间", "状态", "批次号", "挂起原因", "类别", "张数", "方案"]
         )
-        # 短列固定宽度避免随内容漂移，挂起原因和类别平分多余空间，批次号不再吞空白。
-        head = self.ht.horizontalHeader()
-        head.setDefaultAlignment(Qt.AlignLeft | Qt.AlignVCenter)
+        # 短列固定宽度，批次号/挂起原因/类别按 1:1:1.4 分摊剩余宽度，单列有上限。
+        self.ht.horizontalHeader().setSectionResizeMode(QHeaderView.Fixed)
+        self.ht.horizontalHeader().setDefaultAlignment(Qt.AlignCenter)
         self.ht.setWordWrap(False)
-        for col, width in [(0, 54), (1, 176), (2, 74), (3, 100), (6, 58), (7, 84)]:
-            head.setSectionResizeMode(col, QHeaderView.Fixed)
-            self.ht.setColumnWidth(col, width)
-        for col in (4, 5):
-            head.setSectionResizeMode(col, QHeaderView.Stretch)
-        self.ht.horizontalHeaderItem(6).setTextAlignment(
-            Qt.AlignRight | Qt.AlignVCenter
-        )
         self.ht.setStyleSheet("QTableWidget::item{padding:0 10px}")
+        self.ht.viewport().installEventFilter(self)
+        self.fit_history_widths()
         self.ht.cellDoubleClicked.connect(lambda *_: self.detail())
         hl.addWidget(self.ht)
         logs = page("详细日志")
@@ -614,6 +613,21 @@ class Window(QWidget):
         self.refresh()
         self.rt.selectRow(i)
 
+    def eventFilter(self, obj, event):
+        table = getattr(self, "ht", None)
+        if event.type() == QEvent.Resize and table is not None and obj is table.viewport():
+            self.fit_history_widths()
+        return super().eventFilter(obj, event)
+
+    def fit_history_widths(self):
+        widths = dict(self.HISTORY_FIXED)
+        extra = max(0, self.ht.viewport().width() - sum(widths.values()))
+        weight = sum(self.HISTORY_SHARES.values())
+        for col, share in self.HISTORY_SHARES.items():
+            widths[col] = min(self.HISTORY_CAP, int(extra * share / weight))
+        for col, width in widths.items():
+            self.ht.setColumnWidth(col, width)
+
     def history(self):
         self.refresh_days()
         self.records = self.store.history(self.day.currentData())
@@ -639,6 +653,7 @@ class Window(QWidget):
                 for d in [json.loads(data)]
             ],
         )
+        self.fit_history_widths()
         for i in range(self.ht.rowCount()):
             self.ht.item(i, 6).setTextAlignment(Qt.AlignRight | Qt.AlignVCenter)
 
