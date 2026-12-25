@@ -14,6 +14,7 @@ from PySide6.QtWidgets import (
     QHBoxLayout,
     QSizePolicy,
 )
+from engine import MIXED_KIND, PRODUCTION_KINDS, reason_set
 
 
 class ChoiceButton(QPushButton):
@@ -116,6 +117,56 @@ class ChoiceButton(QPushButton):
         return ",".join(self.current)
 
 
+class ReasonPicker(QWidget):
+    """挂起原因多选：单件、多件可同时选中；成品是排版维度，不能与生产混选。"""
+
+    currentTextChanged = Signal(str)
+
+    def __init__(self, value="单件"):
+        super().__init__()
+        line = QHBoxLayout(self)
+        line.setContentsMargins(0, 0, 0, 0)
+        self.boxes = {}
+        for name in (*PRODUCTION_KINDS, "成品"):
+            box = QCheckBox(name)
+            box.setMinimumHeight(26)
+            box.toggled.connect(self.sync)
+            self.boxes[name] = box
+            line.addWidget(box)
+        line.addStretch()
+        self.current = ""
+        self.setCurrentText(value)
+
+    def sync(self, *_):
+        sender = self.sender()
+        if sender is not None and sender.isChecked():
+            others = ("成品",) if sender is not self.boxes["成品"] else PRODUCTION_KINDS
+            for name in others:
+                box = self.boxes[name]
+                if box.isChecked():
+                    box.blockSignals(True)
+                    box.setChecked(False)
+                    box.blockSignals(False)
+        value = self.currentText()
+        if value != self.current:
+            self.current = value
+            self.currentTextChanged.emit(value)
+
+    def currentText(self):
+        picked = [name for name in PRODUCTION_KINDS if self.boxes[name].isChecked()]
+        if picked:
+            return MIXED_KIND if len(picked) == len(PRODUCTION_KINDS) else picked[0]
+        return "成品" if self.boxes["成品"].isChecked() else ""
+
+    def setCurrentText(self, value):
+        picked = reason_set(value)
+        for name, box in self.boxes.items():
+            box.blockSignals(True)
+            box.setChecked(name in picked)
+            box.blockSignals(False)
+        self.current = self.currentText()
+
+
 class RuleSync(QWidget):
     def __init__(self, dialog, worker, reason, mat, col, save):
         super().__init__(dialog)
@@ -150,7 +201,7 @@ class RuleSync(QWidget):
         factory = self.worker.factory_id or store.get("last_option_factory", "")
         catalog = store.get("options:" + factory + ":" + reason, {})
         rules = store.get("followup_rules", store.get("rules", []))
-        preferred = [r for r in rules if r["reason"] == reason]
+        preferred = [r for r in rules if reason_set(r["reason"]) & reason_set(reason)]
 
         def values(field):
             return [x for r in preferred + rules for x in r[field].split(",") if x]

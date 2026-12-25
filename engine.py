@@ -43,6 +43,11 @@ class Rule:
     def layout(self):
         return "货架成品" if self.reason == "成品" else "生产"
 
+    @property
+    def reasons(self):
+        """规则选中的挂起原因集合，MIXED_KIND 表示同时选中单件和多件。"""
+        return reason_set(self.reason)
+
     def for_items(self, items):
         if self.grouped_finished and items:
             present = {x.material for x in items}
@@ -63,7 +68,7 @@ class Rule:
         if (self.morning or self.node) and self.reason == "成品":
             return x.reason == "成品" and (not self.finished_kind or x.kind == self.finished_kind)
         return (
-            (x.reason == self.reason or (self.reason == MIXED_KIND and x.reason in ("单件", "多件")))
+            x.reason in self.reasons
             and x.material in self.materials.split(",")
             and (self.node or x.color in self.colors.split(","))
         )
@@ -129,9 +134,20 @@ def held_model(x, now):
 
 
 MIXED_KIND = "单件和多件"
+PRODUCTION_KINDS = ("单件", "多件")
 MIXED_MATERIALS = ("镜面皮革", "镜面皮革卷材", "pu防水")
 OIL = "防辣椒油"
 OIL_ALONE = 51
+
+
+def reason_set(reason):
+    """把单值配置还原成勾选集合，多选沿用既有的 MIXED_KIND 语义。"""
+    return set(PRODUCTION_KINDS) if reason == MIXED_KIND else {reason}
+
+
+def reason_text(reason):
+    """规则页的挂起原因，多选按材质列的样式显示成「单件、多件」。"""
+    return "、".join(PRODUCTION_KINDS) if reason == MIXED_KIND else reason
 
 
 def upgrade_mixed_rules(rules):
@@ -206,12 +222,17 @@ def shift_action(now):
     return "morning" if now.strftime("%H:%M") < MORNING_END else "run"
 
 
-def shift_schedule(rules):
+def shift_groups(rules):
     active = production_rules(rules)
     normal = [r for r in active if r.reason != MIXED_KIND]
     template = next((r for r in active if r.reason == MIXED_KIND),
                     Rule(reason=MIXED_KIND, colors="", minimum=1, node=True))
     mixed = [replace(template, materials=",".join(MIXED_MATERIALS))]
+    return normal, mixed
+
+
+def shift_schedule(rules):
+    normal, mixed = shift_groups(rules)
     return {"09:00": mixed, "10:30": normal, "11:30": normal,
             "13:00": normal + mixed, "15:00": normal, "16:00": normal + mixed}
 
