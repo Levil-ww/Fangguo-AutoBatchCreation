@@ -92,7 +92,18 @@ class Records(TestCase):
                 app.processEvents()
                 widths = [win.ht.columnWidth(j) for j in range(win.ht.columnCount())]
                 self.assertLessEqual(max(widths), 3 * min(widths))
-                self.assertGreaterEqual(widths[5], 200)
+                for width in (900, 1920):
+                    win.resize(width, 760)
+                    app.processEvents()
+                    scaled = [win.ht.columnWidth(j) for j in range(win.ht.columnCount())]
+                    self.assertEqual(sum(scaled), win.ht.viewport().width())
+                    self.assertLessEqual(max(scaled), 3 * min(scaled))
+                win.resize(1170, 760)
+                app.processEvents()
+                self.assertEqual(
+                    sum(win.ht.columnWidth(j) for j in range(8)), win.ht.viewport().width()
+                )
+                self.assertGreaterEqual(win.ht.columnWidth(5), 200)
                 win.day.setCurrentIndex(win.day.findData(now.strftime("%Y-%m-%d")))
                 win.history()
                 self.assertEqual(win.ht.rowCount(), 2)

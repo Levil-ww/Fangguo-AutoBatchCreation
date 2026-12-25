@@ -84,10 +84,9 @@ def confirm(parent, title, desc):
 
 
 class Window(QWidget):
-    # 建批记录列宽：短列固定，批次号/挂起原因/类别按 1:1:1.4 分摊，单列不超过上限。
-    HISTORY_FIXED = {0: 80, 1: 176, 2: 80, 6: 80, 7: 90}
-    HISTORY_SHARES = {3: 1.0, 4: 1.0, 5: 1.4}
-    HISTORY_CAP = 240
+    # 建批记录列宽：8 列全按权重铺满 viewport，短列保底宽度避免时间等被截断。
+    HISTORY_WEIGHTS = {0: 0.45, 1: 1.1, 2: 0.5, 3: 0.9, 4: 0.9, 5: 1.3, 6: 0.45, 7: 0.55}
+    HISTORY_MIN = {0: 60, 1: 172, 2: 70, 3: 88, 4: 80, 5: 90, 6: 58, 7: 80}
 
     def __init__(self, root):
         super().__init__()
@@ -620,11 +619,28 @@ class Window(QWidget):
         return super().eventFilter(obj, event)
 
     def fit_history_widths(self):
-        widths = dict(self.HISTORY_FIXED)
-        extra = max(0, self.ht.viewport().width() - sum(widths.values()))
-        weight = sum(self.HISTORY_SHARES.values())
-        for col, share in self.HISTORY_SHARES.items():
-            widths[col] = min(self.HISTORY_CAP, int(extra * share / weight))
+        """按权重铺满 viewport：低于保底宽度的列先钉住，余量再按权重分，取整误差补回主列。"""
+        total = self.ht.viewport().width()
+        widths = {}
+        free = dict(self.HISTORY_WEIGHTS)
+        rest = total
+        while free:
+            weight = sum(free.values())
+            part = {col: rest * share / weight for col, share in free.items()}
+            low = [col for col, width in part.items() if width < self.HISTORY_MIN[col]]
+            if not low:
+                widths.update({col: int(width) for col, width in part.items()})
+                break
+            for col in low:
+                widths[col] = self.HISTORY_MIN[col]
+                rest -= self.HISTORY_MIN[col]
+                del free[col]
+            if rest <= 0:
+                widths.update({col: self.HISTORY_MIN[col] for col in free})
+                break
+        gap = total - sum(widths.values())
+        if gap > 0:
+            widths[max(widths, key=lambda col: self.HISTORY_WEIGHTS[col])] += gap
         for col, width in widths.items():
             self.ht.setColumnWidth(col, width)
 
