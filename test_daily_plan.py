@@ -1,0 +1,110 @@
+from datetime import datetime, timedelta
+from pathlib import Path
+from tempfile import TemporaryDirectory
+from unittest import TestCase
+from unittest.mock import Mock, patch
+from daily_plan import DailyPlan, defaults, task, resolve
+from engine import Store, Rule, MIXED_KIND, shift_schedule
+from worker import Worker
+
+NOW = datetime(2026, 12, 25, 8, 0)
+
+
+class DailyTests(TestCase):
+    def setUp(self):
+        self.store = Store(":memory:")
+        self.addCleanup(self.store.db.close)
+
+    def plan(self, tasks, mode=0, factory="123"):
+        return DailyPlan(self.store, tasks, (mode, "", factory))
+
+    def test_default_rules(self):
+        rules = [Rule(materials="双面格"), Rule(reason="成品")]
+        points = shift_schedule(rules)
+        for t in defaults()[1:]:
+            self.assertEqual(resolve(t, rules), points[t["start"]])
+        self.assertEqual(resolve(task("成品", "09:00", 4), rules)[0].reason, "成品")
+        t = task("自定义", "09:00", 5)
+        t["custom"] = [["pu防水", "单件和多件"], ["双面格", "单件"]]
+        self.assertEqual([r.reason for r in resolve(t, rules)], [MIXED_KIND, "单件"])
+
+    def test_minimum_and_skip(self):
+        t = defaults()[0]
+        t["interval"] = 5
+        p = self.plan([t])
+        self.assertEqual(p.take(NOW), t)
+        p.claim(t, NOW)
+        p.finish(t, NOW, True, waiting=True)
+        self.assertIsNone(p.take(NOW.replace(minute=4)))
+        self.assertEqual(p.take(NOW.replace(minute=5)), t)
+        self.assertIsNone(p.take(NOW.replace(minute=30)))
+        self.assertIn("已跳过", p.status(t, NOW))
+
+    def test_force_and_carry(self):
+        t = task("尾班", "08:00", 1, 2, "08:30")
+        p = self.plan([t])
+        p.claim(t, NOW)
+        p.finish(t, NOW.replace(minute=29, second=58), True, waiting=True)
+        self.assertEqual(p.take(NOW.replace(minute=30)), t)
+        early, pu = defaults()[:2]
+        early["carry"] = True
+        p = self.plan([early, pu])
+        self.assertIsNone(p.take(NOW.replace(minute=30)))
+        later = NOW.replace(hour=9)
+        self.assertEqual(p.take(later), early)
+        p.claim(early, later)
+        self.assertEqual(p.take(later + timedelta(minutes=3)), pu)
+
+    def test_restart_and_day(self):
+        tasks = [task("甲", "08:00", 1)]
+        t = tasks[0]
+        p = self.plan(tasks, 1)
+        self.assertTrue(p.claim(t, NOW))
+        self.assertIsNone(self.plan(tasks, 2).take(NOW))
+        p.finish(t, NOW, True)
+        self.assertIsNone(self.plan(tasks, 1).take(NOW))
+        self.assertEqual(self.plan(tasks, 0).take(NOW), t)
+        self.assertEqual(self.plan(tasks, 1, "456").take(NOW), t)
+        self.assertEqual(p.take(NOW + timedelta(days=1)), t)
+
+    def test_window_and_simultaneous(self):
+        a, b = task("甲", "08:00", 1), task("乙", "08:00", 2)
+        p = self.plan([a,b,dict(a, enabled=False)])
+        self.assertEqual(p.take(NOW), a)
+        p.claim(a, NOW)
+        self.assertEqual(p.take(NOW.replace(minute=2)), b)
+        t = defaults()[-1]
+        self.assertEqual(self.plan([t]).take(NOW.replace(hour=16,minute=10)), t)
+        self.assertIsNone(self.plan([t]).take(NOW.replace(hour=16,minute=11)))
+
+    def test_afternoon_probe(self):
+        w = Worker(None)
+        w.store, w.erp = self.store, Mock()
+        w.erp.query.return_value = []
+        with patch("worker.datetime") as clock:
+            clock.now.return_value = NOW.replace(hour=15)
+            w.execute("node", [Rule()], 0, "", 60, morning_minimum=5, deadline="16:00", scheduled=True)
+            self.assertTrue(w.waiting_morning)
+            w.erp.query.assert_called_once()
+            w.erp.submit.assert_not_called()
+
+    def test_editor_persistence(self):
+        from main import QApplication, Window
+        from plan_dialog import PlanDialog
+        from PySide6.QtCore import Qt
+        app = QApplication.instance() or QApplication([])
+        with TemporaryDirectory() as folder:
+            w = Window(Path(folder))
+            try:
+                def edit(dialog):
+                    dialog.table.item(1,0).setCheckState(Qt.Unchecked)
+                    dialog.commit()
+                    return dialog.result()
+                with patch.object(PlanDialog, "exec", edit):
+                    w.edit_plan()
+                self.assertFalse(w.store.get("daily_tasks", [])[1]["enabled"])
+                self.assertEqual(w.trigger.currentIndex(), 2)
+                self.assertEqual(w.trigger.count(), 3)
+            finally:
+                w.close()
+                w.store.db.close()

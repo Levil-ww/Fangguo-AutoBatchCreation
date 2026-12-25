@@ -128,17 +128,21 @@ class Startup(TestCase):
                 window.startup()
                 window.startup()
                 window.start.assert_not_called()
-                self.assertIn("09:00", window.shift_plan.points)
-                window.key.setText("dummy-test-key")
-                with patch("main.confirm", return_value=True):
-                    window.configure_boot()
-                self.assertTrue(window.store.get("boot_secret", ""))
+                self.assertIsNone(window.daily)
+                window.browser = Mock()
+                window.boot.click()
+                self.assertEqual(window.store.get("boot_factory", ""), "123")
+                window.mode.setCurrentIndex(2)
                 window.auto_pending = True
                 window.startup()
                 window.start.assert_not_called()
-                self.assertEqual(window.shift_plan.boot, (0, "", "123"))
-                window.configure_boot()
+                self.assertEqual(window.daily.boot, (0, "", "123"))
+                self.assertEqual(window.trigger.currentText(), "定时执行")
+                window.stop()
+                window.boot.click()
+                self.assertEqual(window.store.get("boot_factory", ""), "")
                 self.assertEqual(window.store.get("boot_secret", ""), "")
+                window.browser = None
             finally:
                 window.close()
                 window.store.db.close()
