@@ -82,7 +82,8 @@ class Records(TestCase):
                 self.assertFalse(win.ht.wordWrap())
                 self.assertEqual(header.defaultAlignment(), int(Qt.AlignCenter))
                 self.assertEqual(
-                    win.ht.item(0, 6).textAlignment(), int(Qt.AlignRight | Qt.AlignVCenter)
+                    {win.ht.item(0, j).textAlignment() for j in range(8)},
+                    {int(Qt.AlignCenter)},
                 )
                 win.resize(1170, 760)
                 win.tabs.setCurrentIndex(

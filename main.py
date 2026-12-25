@@ -671,7 +671,8 @@ class Window(QWidget):
         )
         self.fit_history_widths()
         for i in range(self.ht.rowCount()):
-            self.ht.item(i, 6).setTextAlignment(Qt.AlignRight | Qt.AlignVCenter)
+            for j in range(self.ht.columnCount()):
+                self.ht.item(i, j).setTextAlignment(Qt.AlignCenter)
 
     def refresh_days(self):
         today = datetime.now().strftime("%Y-%m-%d")
