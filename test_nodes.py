@@ -228,7 +228,7 @@ class Nodes(TestCase):
         store = Store(":memory:")
         self.addCleanup(store.db.close)
         win.daily = DailyPlan(store, defaults(), (0, "", "123"))
-        win.rules = [Rule()]
+        win.rules = [Rule(materials="pu防水")]
         win.run_task.side_effect = lambda *args: Window.run_task(win, *args)
         win.worker.pause.is_set.return_value = False
         with patch("main.datetime") as clock:
@@ -244,7 +244,7 @@ class Nodes(TestCase):
         self.assertEqual(list(points), ["09:00","10:30","11:30","13:00","15:00","16:00"])
         mixed = points["09:00"]
         self.assertEqual([(r.reason,r.materials,r.minimum) for r in mixed],
-                         [("单件和多件", ",".join(MIXED_MATERIALS), 1)])
+                         [("单件和多件", "镜面皮革,pu防水", 30)])
         for point in ("10:30","11:30","15:00"):
             self.assertEqual([r.materials for r in points[point]], ["双面格",""])
         for point in ("13:00","16:00"):

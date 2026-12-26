@@ -7,7 +7,7 @@ from app_version import VERSION
 from worker import Worker
 from ui_tables import DataTable, cell, QuantityDelegate, StatusDelegate, status_colors
 from daily_plan import DailyPlan, defaults, resolve, timing, condition, GROUPS
-from plan_dialog import PlanDialog
+from plan_dialog import PlanDialog, edit_morning, rule_details
 from rule_picker import ChoiceButton, ReasonPicker, RuleSync
 from PySide6.QtCore import QUrl
 from embedded import Browser, URL
@@ -96,6 +96,8 @@ class Window(QWidget):
             self.rules = upgrade_mixed_rules(self.rules)
             self.store.put("followup_rules", list(map(asdict, self.rules)))
             self.store.put("mixed_materials_v1", True)
+        saved_morning = self.store.get("morning_rules", None)
+        self.morning = morning_rules() if saved_morning is None else [Rule(**d) for d in saved_morning]
         self.tasks = self.store.get("daily_tasks", defaults())
         if not self.store.get("morning_window_v1", False):
             for task in self.tasks:
@@ -220,9 +222,11 @@ class Window(QWidget):
         self.worker.web_request.connect(self.request_web)
         tabs.currentChanged.connect(self.on_tab)
         self.worker.start()
-        rl = page("后续建批规则")
+        rl = page("建批规则")
         row(
             rl,
+            button("早班规则…", lambda: edit_morning(self)),
+            QLabel("后续规则"),
             *[
                 button(x, lambda a=x: self.edit(a), x == "新增")
                 for x in ["新增", "修改", "复制", "启停", "上移", "下移", "删除"]
@@ -247,7 +251,7 @@ class Window(QWidget):
         rl.addWidget(self.rt)
         rl.addWidget(
             QLabel(
-                "挂起原因可同时勾选单件和多件，成品不可与生产混选。PU 和镜面组启用的材质同时查单件和多件，合批时沿用首条规则的目标张数。其余生产分单多件，成品按材质分组。"
+                "后续规则按顺序去重。镜面皮革、镜面皮革卷材、pu防水归 PU 组，单多件合批，参数沿用首条启用的 PU 规则。成品按材质分组。"
             )
         )
         hl = page("建批记录")
@@ -537,11 +541,20 @@ class Window(QWidget):
 
     def refresh(self):
         self.store.put("followup_rules", list(map(asdict, self.rules)))
+        seen = set()
+        def status(r):
+            if not r.enabled:
+                return "停用"
+            keys = {(r.reason, m.strip()) for m in (r.materials or "成品").split(",")}
+            overlap = keys & seen
+            seen.update(keys)
+            return "已覆盖" if overlap == keys else "部分覆盖" if overlap else "启用"
+
         fill(
             self.rt,
             [
                 [
-                    "启用" if r.enabled else "停用",
+                    status(r),
                     reason_text(r.reason),
                     r.materials or "不限材质",
                     r.layout,
@@ -835,7 +848,7 @@ class Window(QWidget):
             plan.authorized_day = datetime.now().date()
             if not plan.boot[2] or "已登录" not in self.webstate.text():
                 return QMessageBox.warning(self, "定时执行", "请先登录工厂")
-            if not plan.tasks or any(not resolve(t, self.rules) for t in plan.tasks):
+            if not plan.tasks or any(not resolve(t, self.rules, self.morning) for t in plan.tasks):
                 msg = "请启用至少一项任务，并检查各任务的建批规则。"
                 return QMessageBox.warning(self, "定时计划", msg)
             detail = f"\n仅执行 {plan.authorized_day} 当天计划，结束后自动停止。\n" + "\n".join(
@@ -871,13 +884,15 @@ class Window(QWidget):
                 return QMessageBox.warning(self, "今日已处理", plan.records[t["id"]])
             if not confirm(self, "立即执行", f'{t["name"]} · {self.mode.currentText()}，忽略时间和数量条件，占用今日执行次数。\n' + self.scope_label.text()):
                 return
-        rules = resolve(t, self.rules)
+        rules = resolve(t, self.rules, self.morning)
         if not rules:
             return QMessageBox.warning(self, "规则不可用", "请检查此任务的建批规则。")
         if not plan.claim(t, now, manual):
             return
         self.active_task = plan, t
         self.log("定时任务 · " + t["name"])
+        for rule in rules:
+            self.log("生效规则 · " + rule_details(rule))
         action = "morning" if t["group"] == 0 else ("run" if mode else "node")
         probe = not manual and t["kind"] in (1, 2) and now.strftime("%H:%M") < t["end"]
         window = not manual and action == "morning" and t["kind"] == 3
@@ -917,7 +932,7 @@ class Window(QWidget):
         if boot is None and action == "run":
             action = shift_action(datetime.now())
         self.action = action
-        rules = node_rules or (morning_rules() if action == "morning" else production_rules(self.rules))
+        rules = node_rules or (resolve({"group": 0}, self.rules, self.morning) if action == "morning" else production_rules(self.rules))
         mode, key, factory = boot or (self.mode.currentIndex(), self.key.text().strip(), None)
         self.extra_preview = extra_preview
         if extra_preview:

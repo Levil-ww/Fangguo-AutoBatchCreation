@@ -225,7 +225,7 @@ def production_rules(rules):
         if rest:
             result.append(replace(r, materials=",".join(rest)))
         if mixed is None:
-            mixed = replace(r, reason=MIXED_KIND, minimum=1)
+            mixed = replace(r, reason=MIXED_KIND)
             result.append(mixed)
         names.update(selected)
     if mixed:
@@ -242,10 +242,9 @@ def shift_action(now):
 
 def shift_groups(rules):
     active = production_rules(rules)
-    normal = [r for r in active if r.reason != MIXED_KIND]
-    template = next((r for r in active if r.reason == MIXED_KIND),
-                    Rule(reason=MIXED_KIND, colors="", minimum=1, node=True))
-    mixed = [replace(template, materials=",".join(MIXED_MATERIALS))]
+    normal, mixed = [], []
+    for r in active:
+        (mixed if r.materials.split(",")[0] in MIXED_MATERIALS else normal).append(r)
     return normal, mixed
 
 

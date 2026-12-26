@@ -4,7 +4,7 @@ from datetime import datetime
 from PySide6.QtCore import QRect, Qt, QTime, QTimer
 from PySide6.QtWidgets import *
 from daily_plan import GROUPS, KINDS, defaults, resolve, timing, condition, task
-from engine import node_schedule
+from engine import node_schedule, MIXED_KIND, OIL_ALONE
 from ui_tables import DataTable, cell
 
 
@@ -87,7 +87,7 @@ def edit_task(parent, t, rules):
         form.setRowVisible(carry, k == 1)
         form.setRowVisible(custom, group.currentIndex() == 5)
         preview.setText("每天最多执行一次。 " + ("支持单件、多件、单件和多件、成品。" if group.currentIndex() == 5
-                        else " / ".join(r.label for r in resolve(dict(t, group=group.currentIndex()), rules))))
+                        else " / ".join(r.label for r in resolve(dict(t, group=group.currentIndex()), rules, parent.owner.morning))))
         d.adjustSize()
 
     kind.currentIndexChanged.connect(update)
@@ -111,7 +111,7 @@ def edit_task(parent, t, rules):
                     if parts[0] not in ("单件", "多件", "单件和多件", "成品") or (parts[0] == "成品" and len(parts)>1):
                         raise ValueError("每行以订单类型开头，成品单独一行。")
                     data["custom"].append([parts[1] if len(parts)>1 else "", parts[0]])
-            if not resolve(data, rules):
+            if not resolve(data, rules, parent.owner.morning):
                 raise ValueError("此任务没有可执行的规则")
         except ValueError as ex:
             return QMessageBox.warning(d, "检查规则", str(ex))
@@ -148,6 +148,12 @@ class PlanDialog(QDialog):
             timer.timeout.connect(self.refresh_status)
             timer.start(1000)
         layout.addWidget(table)
+        self.details = QPlainTextEdit()
+        self.details.setReadOnly(True)
+        self.details.setFixedHeight(146)
+        layout.addWidget(self.details)
+        table.currentCellChanged.connect(self.show_rules)
+        self.resize(1040, 705)
         self.reload()
         if not locked:
             table.cellDoubleClicked.connect(lambda i, j: self.modify("编辑") if j else None)
@@ -178,6 +184,24 @@ class PlanDialog(QDialog):
             save.clicked.connect(self.commit)
             bottom.addWidget(save)
 
+    def show_rules(self):
+        i = self.table.currentRow()
+        if not 0 <= i < len(self.tasks):
+            self.details.clear()
+            return
+        t = self.tasks[i]
+        rules = resolve(t, self.owner.rules, self.owner.morning)
+        source = {0: "建批规则 → 早班规则", 5: "编辑任务 → 自定义规则"}.get(t["group"], "建批规则 → 后续规则")
+        lines = [f'{t["name"]} · 规则预览（修改位置：{source}）']
+        lines.extend(rule_details(r) for r in rules)
+        if any(r.reason in ("多件", MIXED_KIND) and not r.exceed for r in rules):
+            lines.append("含多件的生产组超目标时按整单均分，拆出的小批可低于最低张数。")
+        if any(r.node and "防辣椒油" in r.materials.split(",") for r in rules):
+            lines.append(f"防辣椒油满 {OIL_ALONE} 张时单多件合并独立分批，最低 1 张。")
+        if not rules:
+            lines.append("没有可执行规则，请检查启用状态和材质。")
+        self.details.setPlainText("\n".join(lines))
+
     def refresh_status(self):
         for i, t in enumerate(self.tasks):
             status = self.plan.status(t, datetime.now())
@@ -203,6 +227,7 @@ class PlanDialog(QDialog):
         self.refresh_status()
         if self.tasks:
             self.table.selectRow(self.tasks.index(selected) if selected else 0)
+        self.show_rules()
 
     def sync(self):
         for i, t in enumerate(self.tasks):
@@ -270,8 +295,76 @@ class PlanDialog(QDialog):
         for t in self.tasks:
             if not t["enabled"]:
                 continue
-            if not resolve(t, self.owner.rules):
+            if not resolve(t, self.owner.rules, self.owner.morning):
                 return QMessageBox.warning(self, "检查计划", t["name"] + " 没有可执行的规则")
             if t["carry"] and not any(x["enabled"] and x["start"] >= t["end"] for x in self.tasks):
                 return QMessageBox.warning(self, "检查计划", t["name"] + " 没有可顺延的后续任务")
         self.accept()
+
+
+def rule_details(r):
+    if r.morning and r.reason == "单件":
+        return f"{r.label} ｜ 每批最多 {r.target} 张，满 2 张起至少均分两批"
+    handling = "允许超量" if r.exceed else "移至下批"
+    return f"{r.label} ｜ 目标 {r.target} 张 · 最低 {r.minimum} 张 · {r.cutoff} 后放行尾单 · {handling}"
+
+
+def edit_morning(owner):
+    from dataclasses import replace, asdict
+    if owner.busy or owner.schedule:
+        return QMessageBox.information(owner, "早班规则", "请先停止任务再修改。")
+    dialog = QDialog(owner)
+    dialog.setWindowTitle("早班规则 · 所有早班任务共用")
+    grid = QGridLayout(dialog)
+    for j, name in enumerate(["启用", "类型", "材质（逗号分隔）", "颜色（空为不限）", "目标张数", "最低张数", "尾单截止", "越界处理"]):
+        grid.addWidget(QLabel(name), 0, j)
+    rows = []
+    for i, r in enumerate(owner.morning, 1):
+        enabled = QCheckBox()
+        enabled.setChecked(r.enabled)
+        material = QLineEdit(r.materials)
+        material.setMinimumWidth(180)
+        colors = QLineEdit(r.colors)
+        target, minimum = QSpinBox(), QSpinBox()
+        for field, value in ((target, r.target), (minimum, r.minimum)):
+            field.setRange(1, 99999)
+            field.setValue(value)
+        cutoff = QTimeEdit(QTime.fromString(r.cutoff, "HH:mm"))
+        cutoff.setDisplayFormat("HH:mm")
+        exceed = QComboBox()
+        exceed.addItems(["移至下批", "允许超量"])
+        exceed.setCurrentIndex(int(r.exceed))
+        row = (enabled, QLabel(r.reason + r.finished_kind), material, colors, target, minimum, cutoff, exceed)
+        rows.append(row)
+        for j, field in enumerate(row):
+            if (r.finished_kind and j in (2, 3)) or (r.reason == "单件" and j >= 5):
+                field.hide()
+                grid.addWidget(QLabel("—"), i, j)
+            else:
+                grid.addWidget(field, i, j)
+    grid.addWidget(QLabel("生产单件满 2 张起至少均分两批，目标为每批上限。成品按单件、多件分别查询，不限材质。"), i+1, 0, 1, 8)
+    buttons = QDialogButtonBox(QDialogButtonBox.Save | QDialogButtonBox.Cancel)
+    grid.addWidget(buttons, i+2, 0, 1, 8)
+
+    def save():
+        updated = []
+        def names(field):
+            return ",".join(dict.fromkeys(x.strip() for x in field.text().replace("，", ",").split(",") if x.strip()))
+        for r, (enabled, _, material, colors, target, minimum, cutoff, exceed) in zip(owner.morning, rows):
+            if not r.finished_kind and not names(material):
+                return QMessageBox.warning(dialog, "检查材质", "生产规则的材质不能为空。")
+            if minimum.value() > target.value():
+                return QMessageBox.warning(dialog, "检查张数", "最低张数不得超过目标。")
+            updated.append(replace(r, enabled=enabled.isChecked(), materials=names(material), colors=names(colors),
+                                   target=target.value(), minimum=minimum.value(), cutoff=cutoff.time().toString("HH:mm"),
+                                   exceed=bool(exceed.currentIndex())))
+        if not any(r.enabled for r in updated):
+            return QMessageBox.warning(dialog, "检查规则", "请至少保留一条早班规则。")
+        owner.store.put("morning_rules", list(map(asdict, updated)))
+        owner.morning = updated
+        dialog.accept()
+
+    buttons.accepted.connect(save)
+    buttons.rejected.connect(dialog.reject)
+    dialog.exec()
+    dialog.deleteLater()

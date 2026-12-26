@@ -114,3 +114,36 @@ class DailyTests(TestCase):
             finally:
                 w.close()
                 w.store.db.close()
+    def test_configured_groups(self):
+        pu = defaults()[1]
+        self.assertEqual(resolve(pu, [Rule(materials="pu防水", enabled=False)]), [])
+        rules = [Rule(materials="pu防水", minimum=7), Rule(reason=MIXED_KIND, materials="双面格")]
+        self.assertEqual([(r.materials,r.minimum) for r in resolve(pu, rules)], [("pu防水",7)])
+        self.assertEqual(resolve(defaults()[2], rules)[0].materials, "双面格")
+        self.assertEqual(resolve(defaults()[0], rules, [Rule(morning=True,target=42)])[0].target,42)
+
+    def test_saved_morning_and_overlap_preview(self):
+        from main import QApplication, Window
+        from plan_dialog import PlanDialog, edit_morning
+        from PySide6.QtWidgets import QDialog, QDialogButtonBox
+        app = QApplication.instance() or QApplication([])
+        with TemporaryDirectory() as folder:
+            w = Window(Path(folder))
+            try:
+                def save(dialog):
+                    dialog.layout().itemAtPosition(1, 4).widget().setValue(47)
+                    dialog.findChild(QDialogButtonBox).accepted.emit()
+                with patch.object(QDialog, "exec", save):
+                    edit_morning(w)
+                self.assertEqual(w.store.get("morning_rules", [])[0]["target"], 47)
+                w.rules = [Rule(materials="双面格,防辣椒油", cutoff="17:20"), Rule()]
+                w.refresh()
+                self.assertEqual(w.rt.item(1, 0).text(), "已覆盖")
+                d = PlanDialog(w, w.plan_view(), False)
+                self.assertIn("47 张", d.details.toPlainText())
+                d.table.selectRow(2)
+                self.assertIn("17:20", d.details.toPlainText())
+                self.assertNotIn("17:00", d.details.toPlainText())
+            finally:
+                w.close()
+                w.store.db.close()

@@ -24,10 +24,10 @@ def defaults(minimum=30):
     ]
 
 
-def resolve(t, rules):
+def resolve(t, rules, morning=None):
     group = t["group"]
     if group == 0:
-        return morning_rules()
+        return morning_rules() if morning is None else [r for r in morning if r.enabled]
     if group == 5:
         return node_schedule([("12:00", m, k) for m, k in t["custom"]]).get("12:00", [])
     normal, mixed = shift_groups(rules)
