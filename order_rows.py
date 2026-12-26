@@ -1,6 +1,6 @@
 import re, time
 
-from engine import Item, datetime, MIXED_KIND
+from engine import Item, datetime, MIXED_KIND, MIXED_MATERIALS, PRODUCTION_KINDS
 
 URL = "https://fangguo.com/factory/usual/orderReview"
 BAD = "作废|锁单|退货|补差价|重做|缺货|缺图|配错素材|印刷原因|退款|取消|异常|冻结|拦截"
@@ -33,6 +33,11 @@ def parse(rows, reason, api_rows=None, partners=None, batched=None):
         if reason == MIXED_KIND and actual not in ("单件", "多件"):
             raise ValueError("单多类型不符")
         for field, expected in (("审核状态", "未审核"), ("挂起状态", actual), ("挂起原因", actual)):
+            # 混材批次复查时可能只剩一种单多类型，仍按该行单多列核对。
+            if (field == "挂起状态" and d.get(field) in ("多件单件", "单件多件")
+                    and actual in PRODUCTION_KINDS and d.get("单多") == actual
+                    and d.get("商品类型") == "半成品" and d.get("材质") in MIXED_MATERIALS):
+                continue
             if field in d and d[field] != expected:
                 issues.append(f"{field}为「{d[field] or '空'}」，预期「{expected}」")
         for field, value in d.items():

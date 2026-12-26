@@ -70,6 +70,19 @@ class Split(TestCase):
         with self.assertRaises(ValueError):
             parse([PROD],"多件",partners={"O":{PROD["条码"]:2}})
 
+    def test_mixed_status_requires_matching_production_row(self):
+        from engine import MIXED_KIND
+        row = dict(PROD, 材质="镜面皮革", 挂起状态="多件单件")
+        pair = [row, dict(row, 条码="2", 挂起状态="单件多件")]
+        single = dict(row, 订单号="S", 条码="3", 单多="单件", 总件数="1", 材质="pu防水")
+        items = parse(pair + [single], MIXED_KIND)
+        self.assertEqual([x.reason for x in items if x.ok], ["多件","多件","单件"])
+        self.assertTrue(parse([single], "单件")[0].ok)
+        self.assertFalse(any(x.ok for x in parse([dict(d, 总件数="5") for d in pair], MIXED_KIND)))
+        for change in [dict(材质="双面格"), dict(商品类型="成品"), dict(挂起状态="多件"),
+                       dict(挂起状态="多件单件锁单"), dict(挂起原因="多件"), dict(审核状态="已审核")]:
+            self.assertFalse(parse([dict(single, **change)], MIXED_KIND)[0].ok)
+
     def test_pu_mixed_query_prepare(self):
         from engine import production_rules
         rule, = production_rules([Rule(materials="pu防水,镜面皮革,镜面皮革卷材")])
