@@ -264,9 +264,9 @@ class Window(QWidget):
             button("确认未创建并解除锁定", lambda: self.resolve(False)),
         )
         self.ht = DataTable(
-            ["编号", "时间", "状态", "批次号", "类别", "挂起原因", "张数", "方案"],
-            (45, 110, 50, 90, 130, 90, 45, 55),
-            (60, 172, 70, 88, 90, 80, 58, 80), compact=True,
+            ["编号", "时间", "状态", "批次号", "方案", "类别", "挂起原因", "张数"],
+            (45, 110, 50, 90, 55, 130, 90, 45),
+            (60, 172, 70, 88, 80, 90, 80, 58), compact=True,
         )
         self.ht.cellDoubleClicked.connect(lambda *_: self.detail())
         hl.addWidget(self.ht)
@@ -699,10 +699,10 @@ class Window(QWidget):
                     t,
                     s,
                     no,
+                    d["layout"],
                     d.get("materials") or material_summary(d.get("items") or []) or "—",
                     hang_reason(d["rule"].get("reason")) or "—",
                     d["total"],
-                    d["layout"],
                 ]
                 for _, t, s, no, data, seq in self.records
                 for d in [json.loads(data)]
