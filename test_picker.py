@@ -60,7 +60,11 @@ class TestPicker(unittest.TestCase):
 
             QTimer.singleShot(100, visit)
             try:
-                w.edit("新增")
+                from unittest.mock import patch
+                with patch("main.confirm", return_value=True) as confirm:
+                    w.edit("新增")
+                    confirm.assert_called_once()
+                    self.assertEqual(confirm.call_args.args[1], "规则重叠")
                 self.assertEqual(len(w.rules), before + 1)
                 self.assertEqual(w.rules[-1].materials, "双面格,吸水皮革")
             finally:

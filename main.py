@@ -662,6 +662,14 @@ class Window(QWidget):
                 return QMessageBox.warning(
                     self, "规则无效", "最低张数不得超过目标。"
                 )
+            earlier = self.rules if action == "新增" else self.rules[:i]
+            if new.enabled:
+                conflicts = [str(j) for j, old in enumerate(earlier, 1)
+                             if old.enabled and old.reason == new.reason and
+                             (new.reason == "成品" or set(old.materials.split(",")) & set(new.materials.split(",")))]
+                if conflicts and not confirm(self, "规则重叠", "与第 " + "、".join(conflicts)
+                                             + " 行重叠，重复项按前面的规则执行。仍要保存吗？"):
+                    return
             if action == "新增":
                 i = len(self.rules)
                 self.rules.append(new)
