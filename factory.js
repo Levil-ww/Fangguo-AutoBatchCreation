@@ -111,6 +111,12 @@ function fangguoPage(cmd) {
     return all(".virtual-table-row-tr",root).filter(r=>r.getBoundingClientRect().bottom>0).map(el=>{
       const d={};
       h.forEach((k,i)=>{if(columns.includes(k))d[k]=text(el.children[i]).replace(/\s/g,"")});
+      // 与 order_rows.parse 一致：虚拟行重绘时，组合标签可能变回该行的单多类型。
+      // 必须在快照比较前处理，查询、勾选和提交复核共用此入口。
+      if(d.商品类型==="半成品" && ["镜面皮革","镜面皮革卷材","pu防水"].includes(d.材质)
+          && ["单件","多件"].includes(d.单多) && ["多件单件","单件多件"].includes(d.挂起状态)){
+        d.挂起状态=d.单多;
+      }
       return {el,d};
     });
   }

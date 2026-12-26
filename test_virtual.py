@@ -4,6 +4,42 @@ from playwright.sync_api import sync_playwright
 
 
 class VirtualRows(TestCase):
+    def test_mixed_status_during_scroll(self):
+        source = Path("factory.js").read_text(encoding="utf8")
+        source = source.replace("  async function run(){", "  async function run(){return {rows:await snapshot()};")
+        source = source.replace("    const current=info();", "    return; const current=info();")
+        with sync_playwright() as pw:
+            browser = pw.chromium.launch(channel="msedge")
+            page = browser.new_page()
+            page.set_content("""<div>全部结果(2条)</div>
+            <div class="order-review-table-wrap"><div class="vue-recycle-scroller" style="height:150px;overflow:auto">
+            <div class="virtual-table-row-th"></div><div id="data" style="height:600px"></div></div></div>
+            <script>
+            const cols=['序号','推送时间','订单号','条码','材质','颜色','审核状态','挂起状态','单多','商品类型'];
+            document.querySelector('.virtual-table-row-th').innerHTML=cols.map(c=>'<span class="virtual-table-row-td">'+c+'</span>').join('');
+            const root=document.querySelector('.vue-recycle-scroller');
+            function paint(){
+              const row=(n,status)=>'<div style="position:absolute;top:100px" class="virtual-table-row-tr">'+
+                [n,'时间','订单'+n,'16103245930'+n,window.mat,'定制','未审核',status,window.kind,'半成品']
+                .map(v=>'<span>'+v+'</span>').join('')+'</div>';
+              document.querySelector('#data').innerHTML=row(1,root.scrollTop?window.after:'多件单件')+
+                (root.scrollTop?row(2,window.kind):'');
+            }
+            root.onscroll=paint;
+            </script>""")
+            for material, kind, after in [("pu防水","单件","单件"), ("镜面皮革","多件","多件"),
+                                          ("镜面皮革卷材","单件","多件"), ("双面格","单件","单件")]:
+                with self.subTest(material=material):
+                    page.evaluate("([m,k,a])=>{window.mat=m;window.kind=k;window.after=a;root.scrollTop=0;paint()}",
+                                  [material,kind,after])
+                    result = page.evaluate("(" + source + ")", dict(op="read"))
+                    if after == kind and material != "双面格":
+                        self.assertIn("rows", result)
+                        self.assertEqual([r["挂起状态"] for r in result["rows"]], [kind,kind])
+                    else:
+                        self.assertIn("挂起状态", result["error"])
+            browser.close()
+
     def test_recover_and_fail_closed(self):
         with sync_playwright() as pw:
             browser = pw.chromium.launch(channel="msedge")
