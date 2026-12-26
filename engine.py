@@ -432,20 +432,23 @@ def split_oil(pools, rules):
 def plan(items, rules, now, urgent=60, blocked=(), period=None, limits=None, merged=(), separate=None):
     groups = defaultdict(list)
     seen = {}
+    conflicts = set()
     for x in items:
         if not x.code or not x.order or x.qty <= 0:
             raise ValueError("订单号、条码或张数异常")
         if x.code in seen:
             if seen[x.code] != x:
-                raise ValueError("条码信息冲突，请刷新")
+                conflicts.update((seen[x.code].order, x.order))
             continue
         seen[x.code] = x
         groups[(x.order, x.reason == "成品")].append(x)
     if separate is None:
         separate = full_finished_mix(seen.values())
     pools = defaultdict(list)
-    skipped = []
+    skipped = sorted(conflicts)
     for (key, _), g in groups.items():
+        if key in conflicts:
+            continue
         if any(
             (not x.ok and not (x.partial and x.order in merged))
             or (

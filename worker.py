@@ -9,6 +9,68 @@ class MorningEnded(Exception):
     """早班正常截止，保留当日后续调度。"""
 
 
+def reconcile_barcodes(results, rules, requery, log, previous=None, excluded=()):
+    """只复查核验结论不同的整单，保留每条规则原来的查询范围。"""
+    labels = dict(order="订单号", reason="挂起原因", material="材质", color="颜色",
+                  qty="张数", pushed="推送时间", deadline="发货截止时间", kind="单多",
+                  model="型号", order_total="总件数", ok="核验状态", partial="整单齐套状态",
+                  exclusion="排除原因")
+    def facts(x):
+        return replace(x, ok=True, partial=False, exclusion="")
+
+    seen, held, retry = {}, set(excluded), set()
+    for i, items in (previous or {}).items():
+        for x in items:
+            seen.setdefault(x.code, (i, x))
+    for i, items in results.items():
+        for x in items:
+            j, old = seen.setdefault(x.code, (i, x))
+            if old == x:
+                continue
+            changes = "；".join(f"{name}「{getattr(old,k)}」→「{getattr(x,k)}」"
+                                for k,name in labels.items() if getattr(old,k) != getattr(x,k))
+            log(f"条码冲突 {x.code} · 订单 {old.order} · 规则 {j+1} {rules[j].label} / "
+                f"规则 {i+1} {rules[i].label} · {changes}")
+            if j in results and facts(old) == facts(x):
+                retry.add(x.order)
+            else:
+                held.update((old.order, x.order))
+    retry -= held
+    if retry:
+        log("条码核验结果不一致，重新查询整单 · " + "、".join(sorted(retry)))
+        indices = [i for i, items in results.items() if any(x.order in retry for x in items)]
+        fresh = requery(indices)
+        verified = {}
+        for i in indices:
+            before = {x.code:x for x in results[i] if x.order in retry}
+            after = {}
+            for x in fresh[i]:
+                if x.code in seen and seen[x.code][1].order != x.order:
+                    held.update((seen[x.code][1].order, x.order))
+                    log(f"复查条码 {x.code} 订单号变化 · {seen[x.code][1].order} → {x.order}")
+                if x.order not in retry:
+                    continue
+                after[x.code] = x
+                if (not x.ok or x.code not in before or facts(x) != facts(before[x.code])
+                        or verified.setdefault(x.code, x) != x):
+                    held.add(x.order)
+                    log(f"复查未通过 · 规则 {i+1} · 订单 {x.order} · 条码 {x.code} · {x.exclusion or '明细不一致'}")
+            for code in before.keys() - after.keys():
+                held.add(before[code].order)
+                log(f"复查缺少条码 {code} · 规则 {i+1} · 订单 {before[code].order}")
+        passed = retry - held
+        if passed:
+            log("条码整单复查通过 · " + "、".join(sorted(passed)))
+        for i in indices:
+            results[i] = [verified[x.code] if x.order in passed else x for x in results[i]]
+    if held:
+        log("条码冲突，整单暂缓 · " + "、".join(sorted(held)))
+        for i, items in results.items():
+            results[i] = [replace(x, ok=False, partial=False, exclusion="条码冲突，整单暂缓")
+                          if x.order in held else x for x in items]
+    return held
+
+
 def finished_display(rule, found, planned=None, blocked=(), now=None, merged=(), manual=False, row_map=None):
     separate = full_finished_mix(found)
     groups = {group: [] for group in FINISHED_GROUPS}
@@ -336,6 +398,7 @@ class Worker(QThread):
         production = []
         excluded_orders = []
         merged = set()
+        conflicts = set()
         if live:
             items = []
             if isinstance(self.erp, ConnectedERP):
@@ -352,21 +415,49 @@ class Worker(QThread):
                 log("接口无可用条码，本轮仅做网页模拟，张数未经接口核对。")
             results = {}
             rules = [x for x in rules if x.enabled]
+            sources = rules.copy()
+            phase_start = 0
+
+            def requery(indices):
+                if isinstance(self.erp, ConnectedERP):
+                    self.erp.partner_cache = {}
+                    self.erp.preview_finished = None
+                current = self.lookup(key, now, period) if key else None
+                fresh = {}
+                for index in indices:
+                    self.check()
+                    if self.deadline and datetime.now() >= self.deadline:
+                        raise MorningEnded
+                    try:
+                        fresh[index] = self.erp.query(sources[index], current)
+                    except ValueError as ex:
+                        log(f"条码复查失败 · {sources[index].label} · {ex}")
+                        fresh[index] = []
+                return fresh
+
+            def reconcile_phase():
+                phase = {j:v for j,v in results.items() if j >= phase_start}
+                previous = {j:v for j,v in results.items() if j < phase_start}
+                conflicts.update(reconcile_barcodes(phase, sources, requery, log, previous, conflicts))
+                results.update(phase)
+                return [x for found in phase.values() for x in found]
             if morning_minimum:
                 if now >= self.deadline:
                     self.waiting_morning = True
                     return
                 log("检测任务可建批订单")
-                candidates = []
-                for rule in rules:
+                probe = {}
+                for index, rule in enumerate(rules):
                     self.check()
                     if datetime.now() >= self.deadline:
                         self.waiting_morning = True
                         return
                     try:
-                        candidates.extend(self.erp.query(rule, rows if rows or mode else None))
+                        probe[index] = self.erp.query(rule, rows if rows or mode else None)
                     except IncompleteList as ex:
                         log(f"任务检测跳过 {rule.label} · {ex}")
+                reconcile_barcodes(probe, sources, requery, log)
+                candidates = [x for found in probe.values() for x in found]
                 ready, _, _ = plan(candidates, rules, now, urgent, blocked, period)
                 total = len({x.order for _, batch in ready for x in batch})
                 if datetime.now() >= self.deadline:
@@ -384,7 +475,9 @@ class Worker(QThread):
             for i, r in enumerate(rules):
                 if self.deadline and datetime.now() >= self.deadline:
                     raise MorningEnded
-                if action == "morning" and mode and r.finished_kind == "单件":
+                if action == "morning" and mode and r.finished_kind and i and not rules[i-1].finished_kind:
+                    items = reconcile_phase()
+                    phase_start = i
                     production, _, excluded_orders = plan(
                         items, rules, now, urgent, blocked, period
                     )
@@ -451,13 +544,12 @@ class Worker(QThread):
                 results[i] = found
                 if r.grouped_finished:
                     self.finished_rows.emit(i, finished_display(r, found))
-                    items.extend(found)
                     continue
                 if found:
                     self.result.emit(i, None, "已查到 · 待分批", f"已查到 {count(found)} 张，等待其余规则查完后汇总整单")
                 else:
                     self.result.emit(i, (0, 0), "无匹配订单", str(self.erp.empty_reason or "筛选后无匹配订单"))
-                items.extend(found)
+            items = reconcile_phase()
             enabled = [r for r in rules if r.enabled]
             for order, parts, state, seen, totals in cross_rule_orders(results):
                 labels = "；".join(f"{enabled[j].label}：{', '.join(part)}" for j, part in parts.items())
@@ -555,7 +647,8 @@ class Worker(QThread):
         )
         self.summary.emit(
             f"计划 {len(batches)} 批、{sum(count(b) for _, b in batches)} 张   ·   等待 {count(waiting)} 张   ·   "
-            f"暂缓 {len(short)} 单   ·   未入批 {len(waiting_merge)} 单   ·   跳过 {failed} 条规则"
+            f"暂缓 {len(short | conflicts)} 单   ·   未入批 {len(waiting_merge)} 单   ·   跳过 {failed} 条规则"
+            + (f"   ·   条码冲突暂缓 {len(conflicts)} 单" if conflicts else "")
             + ("   ·   " + split if action == "morning" else "")
             + ("   ·   仅网页核对" if live and not rows else "")
         )
@@ -564,6 +657,8 @@ class Worker(QThread):
         self.process_batches(remaining, rules, mode, key, now, period, live,
                              preview_rows=rows if live and not mode and rows else None)
         self.plan_detail = f" · 计划 {len(batches)} 批 {sum(count(b) for _, b in batches)} 张"
+        if conflicts:
+            self.plan_detail += f" · 条码冲突暂缓 {len(conflicts)} 单"
         if failed or self.unread_batches:
             self.plan_detail += "（部分跳过）"
             message = f"本轮跳过 {failed} 条规则、{self.unread_batches} 个批次，详见日志"
