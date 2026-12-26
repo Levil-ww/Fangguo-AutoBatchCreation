@@ -14,7 +14,7 @@ def task(name, start, group, kind=0, end=None, minimum=30, uid=None):
 
 def defaults(minimum=30):
     return [
-        task("早班建批", "00:00", 0, 1, "08:30", minimum, "morning"),
+        task("早班建批", "00:00", 0, 3, "08:30", minimum, "morning"),
         task("PU 建批", "09:00", 2, uid="pu"),
         task("上午建批", "10:30", 1, uid="am"),
         task("午前建批", "11:30", 1, uid="noon"),
@@ -36,6 +36,11 @@ def resolve(t, rules):
     return {1: normal, 2: mixed, 3: normal + mixed}[group]
 
 
+def exclusive_end(t):
+    # The morning cutoff is exclusive. The last 16:10 minute remains usable.
+    return t["kind"] == 1 or (t["kind"] == 3 and t["group"] == 0)
+
+
 def timing(t):
     return t["start"] if not t["kind"] else t["start"] + "–" + t["end"]
 
@@ -51,6 +56,7 @@ class DailyPlan:
     def __init__(self, store, tasks, boot):
         self.store, self.boot = store, boot
         self.tasks = sorted((t for t in tasks if t["enabled"]), key=lambda t: t["start"])
+        self.authorized_day = None
         self.day = None
         self.queue = []
 
@@ -80,7 +86,7 @@ class DailyPlan:
         if t["id"] in self.retry and now.strftime("%H:%M") < t["end"]:
             return "等待复查 " + self.retry[t["id"]].strftime("%H:%M")
         hm = now.strftime("%H:%M")
-        if hm > t["end"] or (hm == t["end"] and t["kind"] == 1):
+        if hm > t["end"] or (hm == t["end"] and exclusive_end(t)):
             return "待顺延" if t["carry"] else "已过时段"
         return "等待执行" if hm < t["start"] else "已到时间"
 
@@ -101,7 +107,7 @@ class DailyPlan:
                         self.queue.append(t)
                         continue
                 self.save(t, "已跳过", now)
-            elif hm > t["end"]:
+            elif hm > t["end"] or (exclusive_end(t) and hm == t["end"]):
                 self.save(t, "已跳过", now)
             elif hm == t["end"] or now >= self.retry.get(uid, now):
                 self.queue.append(t)
@@ -114,7 +120,7 @@ class DailyPlan:
             if t["kind"] == 1 and hm >= t["end"] and t["carry"]:
                 if not any(x["start"] >= t["end"] and x["start"] <= hm for x in self.tasks):
                     continue
-            if t["kind"] == 1 and hm >= t["end"] and not t["carry"]:
+            if exclusive_end(t) and hm >= t["end"] and not t["carry"]:
                 self.save(t, "已跳过", now)
                 continue
             return t

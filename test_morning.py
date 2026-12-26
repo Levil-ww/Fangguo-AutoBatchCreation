@@ -189,39 +189,65 @@ class Morning(TestCase):
         self.assertEqual(len(w.store.blocked()),491)
 
 class Startup(TestCase):
-    def test_saved_factory_and_preview(self):
+    def test_old_auto_login_and_saved_plan_wait_for_operator(self):
         import tempfile
         from pathlib import Path
         from main import QApplication, Window
+        from daily_plan import defaults
         app = QApplication.instance() or QApplication([])
         with tempfile.TemporaryDirectory() as folder:
-            window = Window(Path(folder))
+            root = Path(folder)
+            store = Store(root / "jobs.db")
+            store.put("boot_factory", "123")
+            tasks = defaults(42)
+            tasks[0]["kind"] = 1
+            store.put("daily_tasks", tasks)
+            store.db.close()
+            window = Window(root)
             try:
                 window.worker.factory_id = "123"
-                window.set_session("已登录")
-                clock = patch("main.datetime").start()
-                self.addCleanup(patch.stopall)
-                clock.now.return_value = datetime(2026,12,24,8,45)
-                window.start = Mock()
-                window.auto_pending = True
-                window.startup()
-                window.startup()
-                window.start.assert_not_called()
-                self.assertIsNone(window.daily)
                 window.browser = Mock()
-                window.boot.click()
-                self.assertEqual(window.store.get("boot_factory", ""), "123")
-                window.mode.setCurrentIndex(2)
-                window.auto_pending = True
-                window.startup()
-                window.start.assert_not_called()
-                self.assertEqual(window.daily.boot, (0, "", "123"))
-                self.assertEqual(window.trigger.currentText(), "定时执行")
-                window.stop()
-                window.boot.click()
-                self.assertEqual(window.store.get("boot_factory", ""), "")
-                self.assertEqual(window.store.get("boot_secret", ""), "")
-                window.browser = None
+                window.start = Mock()
+                with patch("main.datetime") as clock:
+                    clock.now.return_value = datetime(2026,12,26,7,52)
+                    for status in ["已登录", "待登录", "已登录"]:
+                        window.set_session(status)
+                        window.tick()
+                    self.assertEqual(window.trigger.currentText(), "手动执行")
+                    self.assertEqual(window.mode.currentIndex(), 0)
+                    self.assertEqual(window.tasks, defaults(42))
+                    self.assertIsNone(window.schedule)
+                    self.assertIsNone(window.daily)
+                    window.start.assert_not_called()
+                    self.assertEqual(window.execute_button.text(), "开始模拟")
+                    window.execute_button.click()
+                    window.start.assert_called_once_with("run")
+                    window.start.reset_mock()
+                    window.trigger.setCurrentIndex(2)
+                    window.tick()
+                    window.start.assert_not_called()
+                    self.assertEqual(window.execute_button.text(), "启动定时计划")
+                    window.execute_button.click()
+                    window.start.assert_called_once()
+                    self.assertEqual(window.start.call_args.args[0], "morning")
+                    self.assertEqual(window.start.call_args.args[3:], (0, "08:30"))
+                    window.stop()
+                    window.active_task = None
+                    window.start.reset_mock()
+                    window.key.setText("test-only")
+                    window.mode.setCurrentIndex(2)
+                    with patch("main.confirm", return_value=True) as confirm:
+                        window.execute_button.click()
+                        self.assertEqual(window.start.call_args.args[1][0], 2)
+                        clock.now.return_value = datetime(2026,12,26,9)
+                        window.tick()
+                        self.assertEqual(window.start.call_count, 2)
+                        confirm.assert_called_once()
+                        clock.now.return_value = datetime(2026,12,27,7)
+                        window.tick()
+                        self.assertIsNone(window.schedule)
+                        self.assertEqual(window.start.call_count, 2)
             finally:
+                window.browser = None
                 window.close()
                 window.store.db.close()

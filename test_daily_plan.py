@@ -28,8 +28,14 @@ class DailyTests(TestCase):
         t["custom"] = [["pu防水", "单件和多件"], ["双面格", "单件"]]
         self.assertEqual([r.reason for r in resolve(t, rules)], [MIXED_KIND, "单件"])
 
+    def test_morning_starts_without_threshold_before_cutoff(self):
+        tasks = defaults()
+        self.assertEqual(tasks[0]["kind"], 3)
+        self.assertEqual(self.plan(tasks).take(NOW.replace(minute=29)), tasks[0])
+        self.assertIsNone(self.plan(tasks).take(NOW.replace(minute=30)))
+
     def test_minimum_and_skip(self):
-        t = defaults()[0]
+        t = dict(defaults()[0], kind=1)
         t["interval"] = 5
         p = self.plan([t])
         self.assertEqual(p.take(NOW), t)
@@ -47,7 +53,7 @@ class DailyTests(TestCase):
         p.finish(t, NOW.replace(minute=29, second=58), True, waiting=True)
         self.assertEqual(p.take(NOW.replace(minute=30)), t)
         early, pu = defaults()[:2]
-        early["carry"] = True
+        early.update(kind=1, carry=True)
         p = self.plan([early, pu])
         self.assertIsNone(p.take(NOW.replace(minute=30)))
         later = NOW.replace(hour=9)

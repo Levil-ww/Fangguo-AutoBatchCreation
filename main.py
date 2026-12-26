@@ -96,10 +96,15 @@ class Window(QWidget):
             self.rules = upgrade_mixed_rules(self.rules)
             self.store.put("followup_rules", list(map(asdict, self.rules)))
             self.store.put("mixed_materials_v1", True)
-        self.tasks = self.store.get("daily_tasks", defaults(self.store.get("morning_orders", 30)))
+        self.tasks = self.store.get("daily_tasks", defaults())
+        if not self.store.get("morning_window_v1", False):
+            for task in self.tasks:
+                if task["id"] == "morning" and task["group"] == 0 and task["kind"] == 1:
+                    task.update(kind=3, carry=False)
+                    self.store.put("daily_tasks", self.tasks)
+            self.store.put("morning_window_v1", True)
         self.daily = None
         self.active_task = None
-        self.auto_pending = False
         self.busy = False
         self.schedule = None
         self.worker = Worker(root)
@@ -117,9 +122,9 @@ class Window(QWidget):
         box = QVBoxLayout(self)
         box.setContentsMargins(26, 22, 26, 24)
         box.setSpacing(16)
-        title = QLabel("方果   /   自动建批")
+        title = QLabel("方果  ·  自动建批")
         title.setObjectName("title")
-        self.state = QLabel("就绪")
+        self.state = QLabel("等待手动启动")
         row(
             box,
             title,
@@ -148,22 +153,18 @@ class Window(QWidget):
 
         self.mode = combo(["模拟运行", "半自动 · 逐批确认", "全自动 · 直接提交"])
         self.trigger = combo(["手动执行", "间隔循环", "定时执行"])
-        if self.store.get("daily_tasks", None) is not None:
-            self.trigger.setCurrentIndex(2)
         self.interval = spin(self.store.get("interval", 5), 1440)
         self.urgent = spin(self.store.get("urgent", 60), 1440)
         self.key = QLineEdit()
         self.key.textChanged.connect(lambda: self.apistate.setText("API · 未测试"))
         self.key.setEchoMode(QLineEdit.Password)
         self.key.setPlaceholderText("填写工厂 API Key，普通模拟可留空")
-        self.boot = QPushButton()
-        self.boot.setCheckable(True)
-        self.boot.setChecked(bool(self.store.get("boot_factory", "")))
-        self.boot.clicked.connect(self.configure_boot)
-        self.boot_label()
         self.build_settings(home)
         self.extra_preview = False
-        self.execute_button = button("执行 / 启动调度", self.begin, True)
+        self.execute_button = button("", self.begin, True)
+        self.trigger.currentIndexChanged.connect(self.update_execute_button)
+        self.mode.currentIndexChanged.connect(self.update_execute_button)
+        self.update_execute_button()
         row(
             home,
             self.execute_button,
@@ -289,7 +290,7 @@ class Window(QWidget):
         if self.store.pending():
             self.log("有待核实批次，请先到记录页处理。")
         self.log(
-            "软件内登录后自动识别工厂与日期。只读测试仅检查 API。模拟运行可不填 Key，不会提交审核。"
+            "登录后仅识别工厂和日期。请确认店铺订单已同步到工厂，再手动执行或启动调度。"
         )
         self.timer = QTimer(self)
         self.timer.timeout.connect(self.tick)
@@ -370,45 +371,16 @@ class Window(QWidget):
             self.interval.setVisible(index == 1)
             self.today.setVisible(index == 2)
             hint.setVisible(index != 2)
-            hint.setText("点击执行后运行一次" if not index else "首次立即运行，之后按间隔重复")
+            hint.setText("确认店铺订单已同步到工厂后，再执行一次" if not index else "手动启动后立即执行，之后按间隔重复")
             self.update_today()
 
         self.trigger.currentIndexChanged.connect(describe_trigger)
         self.mode.currentIndexChanged.connect(self.update_today)
         section(3, "执行方式", self.trigger, self.interval, hint, self.plan_button, self.today)
         describe_trigger(self.trigger.currentIndex())
-        self.boot.setStyleSheet("QPushButton:checked {background:#e2f6ef;color:#08755d;border-color:#95d4bf}")
-        section(4, "启动设置", self.boot, "仅模拟，不会真实提交")
         self.key.setMaximumWidth(500)
-        section(5, "官方接口", self.key, "真实提交前需填写，模拟可留空",
+        section(4, "官方接口", self.key, "真实提交前需填写，模拟可留空",
                 action=button("只读测试", lambda: self.start("test")))
-
-    def boot_label(self):
-        factory = self.store.get("boot_factory", "")
-        self.boot.setText(f"已开启 · 工厂 {factory} 登录后模拟" if factory else "已关闭 · 点击开启登录后自动模拟")
-
-    def configure_boot(self, checked):
-        factory = self.worker.factory_id
-        if checked and (not factory or "已登录" not in self.webstate.text()):
-            self.boot.setChecked(False)
-            return QMessageBox.warning(self, "启动模拟", "请先登录要绑定的工厂。")
-        self.store.put("boot_factory", factory if checked else "")
-        self.store.put("boot_secret", "")
-        self.auto_pending = False
-        self.boot_label()
-
-    def startup(self):
-        if not self.auto_pending or self.busy or self.schedule or "已登录" not in self.webstate.text():
-            return
-        self.auto_pending = False
-        factory = self.store.get("boot_factory", "")
-        if not factory or factory != self.worker.factory_id:
-            return self.log("启动模拟未开启或登录工厂不匹配，未启动计划。")
-        self.mode.setCurrentIndex(0)
-        self.key.clear()
-        self.trigger.setCurrentIndex(2)
-        self.tabs.setCurrentIndex(0)
-        self.begin(automatic=True)
 
     def plan_view(self):
         return self.daily or DailyPlan(self.store, self.tasks,
@@ -417,7 +389,6 @@ class Window(QWidget):
     def edit_plan(self):
         if self.busy and not self.schedule:
             return self.log("请先等待当前任务结束。")
-        self.auto_pending = False
         d = PlanDialog(self, self.plan_view(), bool(self.schedule))
         if d.exec():
             self.tasks = d.tasks
@@ -430,7 +401,7 @@ class Window(QWidget):
             return
         plan = self.plan_view()
         now = datetime.now()
-        if not self.active_task:
+        if plan.day is None or not self.active_task:
             plan.refresh(now)
         pending = [t for t in plan.tasks if t["id"] not in plan.records and
                    plan.status(t, now) != "已过时段"]
@@ -558,8 +529,6 @@ class Window(QWidget):
     def set_session(self, s):
         self.webstate.setText("网页 · " + s)
         self.update_today()
-        if self.auto_pending and "已登录" in s:
-            QTimer.singleShot(1200, self.startup)
         color = "#087651" if "已登录" in s else "#a4500b"
         self.webstate.setStyleSheet(f"font-weight:bold;color:{color};padding:6px")
 
@@ -834,27 +803,28 @@ class Window(QWidget):
             self.execute_button.setText("立即模拟一次")
             self.execute_button.setToolTip("按当前时间手动模拟，不占用计划次数，不影响后续模拟条码。")
         else:
-            self.execute_button.setText("调度中" if self.schedule else "执行 / 启动调度")
+            single = "开始模拟" if not self.mode.currentIndex() else "执行一次"
+            action = (single, "启动循环", "启动定时计划")[self.trigger.currentIndex()]
+            self.execute_button.setText("调度中" if self.schedule else action)
             self.execute_button.setToolTip("")
 
     def lock_schedule(self, locked):
         self.update_execute_button()
-        for field in (self.mode, self.key, self.trigger, self.interval, self.urgent, self.boot):
+        for field in (self.mode, self.key, self.trigger, self.interval, self.urgent):
             field.setEnabled(not locked)
         self.plan_button.setText("查看今日计划" if locked else "编辑定时计划")
 
-    def begin(self, automatic=False):
+    def begin(self):
         if self.busy:
             return
         if self.schedule:
-            if automatic or self.mode.currentIndex() or self.worker.pause.is_set():
+            if self.mode.currentIndex() or self.worker.pause.is_set():
                 return
             self.log("立即模拟一次 · 不占用定时任务次数")
             return self.start("run", extra_preview=True)
         if self.browser is None:
             self.open_factory()
             return
-        self.auto_pending = False
         trigger = self.trigger.currentIndex()
         mode = self.mode.currentIndex()
         plan = self.plan_view()
@@ -862,21 +832,23 @@ class Window(QWidget):
             return QMessageBox.warning(self, "真实提交", "请先填写工厂 API Key")
         detail = ""
         if trigger == 2:
+            plan.authorized_day = datetime.now().date()
             if not plan.boot[2] or "已登录" not in self.webstate.text():
                 return QMessageBox.warning(self, "定时执行", "请先登录工厂")
             if not plan.tasks or any(not resolve(t, self.rules) for t in plan.tasks):
                 msg = "请启用至少一项任务，并检查各任务的建批规则。"
-                return self.log(msg) if automatic else QMessageBox.warning(self, "定时计划", msg)
-            detail = "\n每天重复，直至停止调度。\n" + "\n".join(
+                return QMessageBox.warning(self, "定时计划", msg)
+            detail = f"\n仅执行 {plan.authorized_day} 当天计划，结束后自动停止。\n" + "\n".join(
                 f'{timing(t)} {t["name"]} · {condition(t)} · {GROUPS[t["group"]]}' for t in plan.tasks)
-        if mode and not confirm(self, "开启真实操作",
-                "将按网页日期真实审核建批，请核对工厂和计划。" + "\n" + self.scope_label.text() + detail):
+        prompt = "将按网页日期真实审核建批，请核对工厂和计划。"
+        if mode == 2 and trigger == 2:
+            prompt = f"确认工厂 {plan.boot[2]} 的订单已同步？仅今日自动审核建批，不再逐批确认。"
+        if mode and not confirm(self, "开启真实操作", prompt + "\n" + self.scope_label.text() + detail):
             return
         self.store.put("interval", self.interval.value())
         self.store.put("urgent", self.urgent.value())
         if not trigger:
             return self.start("run")
-        self.auto_pending = False
         self.worker.pause.clear()
         self.schedule = trigger
         self.daily = plan if trigger == 2 else None
@@ -908,12 +880,22 @@ class Window(QWidget):
         self.log("定时任务 · " + t["name"])
         action = "morning" if t["group"] == 0 else ("run" if mode else "node")
         probe = not manual and t["kind"] in (1, 2) and now.strftime("%H:%M") < t["end"]
-        self.start(action, plan.boot, rules, t["minimum"] if probe else 0, t["end"] if probe else "")
+        window = not manual and action == "morning" and t["kind"] == 3
+        self.start(action, plan.boot, rules, t["minimum"] if probe else 0, t["end"] if probe or window else "")
+
+    def end_daily(self):
+        self.stop()
+        self.state.setText("当天计划已结束")
+        self.log("当天计划已结束。下次请确认订单同步后重新启动。")
+        self.update_today()
 
     def tick(self):
+        now = datetime.now()
+        if self.daily and self.daily.authorized_day and self.daily.authorized_day != now.date():
+            self.end_daily()
+            return
         if self.worker.pause.is_set():
             return
-        now = datetime.now()
         if self.busy:
             if self.daily and self.daily.day == now.date():
                 self.daily.collect(now)
@@ -922,6 +904,9 @@ class Window(QWidget):
             t = self.daily.take(now)
             if t:
                 self.run_task(t, self.daily)
+            elif all(task["id"] in self.daily.records for task in self.daily.tasks):
+                self.end_daily()
+                return
             self.update_today()
         elif self.schedule == 1 and now >= self.next:
             self.start("run")
@@ -929,7 +914,6 @@ class Window(QWidget):
     def start(self, action, boot=None, node_rules=None, minimum=0, deadline="", extra_preview=False):
         if self.busy or (self.schedule and action != "run" and boot is None):
             return
-        self.auto_pending = False
         if boot is None and action == "run":
             action = shift_action(datetime.now())
         self.action = action
@@ -958,7 +942,7 @@ class Window(QWidget):
             (
                 action,
                 rules, mode, key, self.urgent.value(), factory,
-                action == "run" and (not self.schedule or extra_preview) and boot is None,
+                mode == 0 and action == "run" and (not self.schedule or extra_preview) and boot is None,
                 minimum, deadline, boot is not None, extra_preview,
             )
         )
@@ -975,7 +959,6 @@ class Window(QWidget):
         self.update_execute_button()
 
     def stop(self):
-        self.auto_pending = False
         self.daily = None
         self.schedule = None
         self.worker.stop.set()
@@ -1078,7 +1061,6 @@ if __name__ == "__main__":
             QTimer.singleShot(ms, check_login)
         QTimer.singleShot(20000, lambda: app.exit(3))
     elif "--smoke" not in sys.argv:
-        win.auto_pending = bool(win.store.get("boot_factory", ""))
         win.open_factory()
     if "--smoke" in sys.argv:
         win.worker.done.connect(lambda ok: QTimer.singleShot(100, win.close))

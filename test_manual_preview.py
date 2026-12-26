@@ -3,11 +3,32 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 from unittest import TestCase
 from unittest.mock import Mock, patch
-from main import Window, QApplication, QPushButton
+from main import Window, QApplication
 from daily_plan import DailyPlan
 
 
 class ManualPreview(TestCase):
+    def test_manual_run_only_selects_quantities_in_simulation(self):
+        app = QApplication.instance() or QApplication([])
+        with TemporaryDirectory() as folder:
+            w = Window(Path(folder))
+            try:
+                with patch.object(w.worker.queue, "put") as enqueue, patch("main.datetime") as clock:
+                    clock.now.return_value = datetime(2026, 12, 25, 14, 13)
+                    for mode in (0, 1, 2):
+                        with self.subTest(mode=mode):
+                            w.mode.setCurrentIndex(mode)
+                            w.start("run")
+                            enqueue.assert_called_once()
+                            args = enqueue.call_args.args[0]
+                            self.assertEqual((args[0], args[2], args[6]), ("run", mode, mode == 0))
+                            enqueue.reset_mock()
+                            w.done(True)
+            finally:
+                w.busy = False
+                w.close()
+                w.store.db.close()
+
     def test_idle_schedule_accepts_preview(self):
         app = QApplication.instance() or QApplication([])
         with TemporaryDirectory() as folder:
@@ -18,7 +39,7 @@ class ManualPreview(TestCase):
                 w.schedule = 2
                 w.daily = plan = DailyPlan(w.store, w.tasks, (0, "", "123"))
                 w.lock_schedule(True)
-                button = next(b for b in w.findChildren(QPushButton) if b.text() in ("执行 / 启动调度", "立即模拟一次"))
+                button = w.execute_button
                 with patch.object(w.worker.queue, "put") as enqueue, patch("main.datetime") as clock:
                     clock.now.return_value = datetime(2026,12,25,14,13)
                     button.click()

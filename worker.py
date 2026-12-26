@@ -299,7 +299,7 @@ class Worker(QThread):
         self.scheduled = scheduled
         self.deadline = (now.replace(hour=int((deadline or MORNING_END)[:2]),
                                      minute=int((deadline or MORNING_END)[3:]), second=0, microsecond=0)
-                         if morning_minimum else None)
+                         if morning_minimum or deadline else None)
         self.expired = False
         self.plan_detail = ""
         if action == "login":
@@ -485,7 +485,7 @@ class Worker(QThread):
             # 已模拟的同单条码仍用于件数核对，但不阻塞 10:30 后的剩余条码。
             items = [x for x in items if x.code not in self.simulated]
         limits = None
-        if choose and action == "run":
+        if mode == 0 and choose and action == "run":
             rules = [replace(r, minimum=1) for r in rules]
             available, _, _ = plan(items, rules, now, urgent, blocked, period, merged=merged)
             counts = defaultdict(int)

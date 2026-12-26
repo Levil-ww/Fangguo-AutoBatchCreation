@@ -132,12 +132,12 @@ class PlanDialog(QDialog):
         super().__init__(owner)
         self.owner, self.plan, self.locked = owner, plan, locked
         self.tasks = deepcopy(owner.tasks)
-        self.setWindowTitle("每日建批计划")
+        self.setWindowTitle("当天建批计划")
         self.resize(1000, 530)
         layout = QVBoxLayout(self)
         layout.setSpacing(12)
         layout.addWidget(QLabel("调度中，停止调度后可修改计划。" if locked else
-            "模拟、半自动和全自动共用此计划。每天每项执行一次，已完成的任务修改后次日生效。"))
+            "计划保存后每天需手动启动。每项当天最多执行一次，全部结束后自动停止。"))
         self.table = table = DataTable(
             ["启用", "任务名称", "时间", "触发条件", "建批规则", "今日状态"],
             (7, 15, 15, 19, 15, 29), (60, 102, 110, 146, 105, 180),
