@@ -12,7 +12,81 @@ def singles(material, n):
             for i in range(n)]
 
 
+def multiples(material, sizes):
+    return [Item(f"多件-{material}-{i}", f"多件-{material}-{i}-{j}", "多件",
+                 material, "标准", 1, now, model="标准", order_total=n)
+            for i, n in enumerate(sizes) for j in range(n)]
+
+
 class Morning(TestCase):
+    def test_morning_only_prepares_eligible_materials(self):
+        from dataclasses import replace
+        w = Worker(None)
+        w.store = Store(":memory:")
+        self.addCleanup(w.store.db.close)
+        w.erp = Mock(empty_reason="")
+        items = singles("双面格", 10) + multiples("防辣椒油", [2, 3])
+        items += [replace(x, model="裁剪有图") for x in
+                  singles("防辣椒油", 4) + multiples("双面格", [2])]
+
+        def query(rule, rows):
+            found = [x for x in items if rule.matches(x)]
+            w.erp.counts = (len({x.order for x in found}), len(found))
+            return found
+
+        w.erp.query.side_effect = query
+        with patch("worker.datetime") as clock:
+            clock.now.return_value = now.replace(hour=7, minute=55)
+            w.execute("morning", morning_rules(), 0, "", 60)
+        self.assertEqual([(c.args[0].reason, c.args[0].materials, len(c.args[1]))
+                          for c in w.erp.prepare.call_args_list],
+                         [("单件", "双面格", 5), ("单件", "双面格", 5), ("多件", "防辣椒油", 5)])
+        w.erp.submit.assert_not_called()
+
+    def test_materials_follow_available_orders(self):
+        rules = morning_rules()
+        pair = {"双面格", "防辣椒油"}
+        for reason in ("单件", "多件"):
+            for present in (pair, {"双面格"}, {"防辣椒油"}, set()):
+                with self.subTest(reason=reason, materials=present):
+                    items = []
+                    for material in sorted(present):
+                        items.extend(singles(material, 60) if reason == "单件"
+                                     else multiples(material, [2] * 30))
+                    batches, waiting, skipped = plan(items, rules, now)
+                    self.assertFalse(waiting or skipped)
+                    self.assertEqual(sorted(x.code for _, b in batches for x in b),
+                                     sorted(x.code for x in items))
+                    for index, batch in batches:
+                        actual = rules[index].for_items(batch)
+                        self.assertEqual(actual.reason, reason)
+                        self.assertEqual({x.material for x in batch}, present)
+                        self.assertEqual(set(actual.materials.split(",")), present)
+                    self.assertEqual(rules[1].materials, "双面格,防辣椒油")
+                    self.assertEqual(rules[3].materials, "双面格,防辣椒油")
+
+    def test_multi_material_pools(self):
+        rules = morning_rules()
+        # Synthetic two- and three-piece orders matching the observed batch sizes.
+        items = (multiples("吸水皮革", [2]*38) + multiples("双面格", [2]*30)
+                 + multiples("防辣椒油", [2]*13 + [3]))
+        batches, waiting, skipped = plan(items, rules, now)
+        self.assertEqual([(rules[i].layout, len(b), {x.material for x in b}) for i, b in batches],
+                         [("生产", 76, {"吸水皮革"}), ("生产", 89, {"双面格", "防辣椒油"})])
+        self.assertFalse(waiting or skipped)
+
+    def test_multi_over_target_balances_whole_orders(self):
+        items = multiples("吸水皮革", [2]*75)
+        batches, waiting, skipped = plan(items, morning_rules(), now)
+        self.assertEqual(sorted(len(b) for _, b in batches), [74, 76])
+        self.assertFalse({x.order for x in batches[0][1]} & {x.order for x in batches[1][1]})
+        self.assertFalse(waiting or skipped)
+
+    def test_morning_multi_colors(self):
+        from dataclasses import replace
+        custom = [replace(x, color="定制") for x in multiples("双面格", [2])]
+        self.assertEqual(plan(custom, morning_rules(), now)[0][0][1], custom)
+
     def test_standard_only_and_layout(self):
         from dataclasses import replace
         from engine import Rule, MIXED_KIND
@@ -20,7 +94,7 @@ class Morning(TestCase):
         custom = [replace(singles(m, 1)[0], color="定制", model="定制尺寸")
                   for m in ("吸水皮革", "双面格", "防辣椒油")]
         self.assertEqual(plan(custom, rules, now)[0], [])
-        self.assertEqual([r.layout for r in rules], ["生产", "生产", "货架成品", "货架成品"])
+        self.assertEqual([r.layout for r in rules], ["生产"] * 4 + ["货架成品"] * 2)
         for kind in ("单件", "多件", MIXED_KIND):
             self.assertEqual(Rule(reason=kind).layout, "生产")
 
@@ -32,7 +106,7 @@ class Morning(TestCase):
         w.erp.empty_reason = ""
         t = now.replace(hour=8, minute=15)
         def query(rule, rows):
-            result = singles("吸水皮革", 2) if rule.materials == "吸水皮革" else []
+            result = singles("吸水皮革", 2) if rule.reason == "单件" and rule.materials == "吸水皮革" else []
             w.erp.counts = len(result), len(result)
             return result
         w.erp.query.side_effect = query
@@ -62,6 +136,8 @@ class Morning(TestCase):
             if r.reason == "成品":
                 data = [Item(r.finished_kind, r.finished_kind, "成品", "双面格",
                              "标准", 1, now, kind=r.finished_kind, model="标准")]
+            elif r.reason == "多件":
+                data = []
             else:
                 data = singles(r.materials.split(",")[0], 188 if r.materials == "吸水皮革" else 120)
             w.erp.counts = len(data), len(data)
@@ -75,7 +151,7 @@ class Morning(TestCase):
         self.assertEqual([row[1][1] for rows in results.values() for row in rows],
                          [94, 94, 60, 60, 1, 1])
         self.assertEqual(results[0][0][2], "模拟异常")
-        self.assertEqual(results[3][0][2], "已计划")
+        self.assertEqual(results[len(morning_rules()) - 1][0][2], "已计划")
         w.erp.submit.assert_not_called()
 
     def test_flow(self):
@@ -92,6 +168,9 @@ class Morning(TestCase):
                           Item("m","b","成品","吸水皮革","标准",1,now,kind="多件",model="定制"),
                           Item("s","c","成品","防辣椒油","定制",1,now,kind="单件",model="标准")]
                 result = [x for x in result if r.matches(x)]
+            elif r.reason == "多件":
+                result = (multiples("吸水皮革", [2]*38) if r.materials == "吸水皮革"
+                          else multiples("双面格", [2]*30) + multiples("防辣椒油", [2]*13 + [3]))
             elif r.materials == "吸水皮革":
                 result = singles("吸水皮革", 165)
             else:
@@ -105,9 +184,9 @@ class Morning(TestCase):
         w.erp.submit.side_effect = submit
         with patch("worker.api.fetch", return_value={}):
             w.execute("morning", morning_rules(), 2, "dummy", 60)
-        self.assertEqual(events, ["单件","单件",("",83),("",82),("",79),("",79),
+        self.assertEqual(events, ["单件","单件","多件","多件",("",83),("",82),("",79),("",79),("",76),("",89),
                                   "成品","成品",("单件",1),("多件",2)])
-        self.assertEqual(len(w.store.blocked()),326)
+        self.assertEqual(len(w.store.blocked()),491)
 
 class Startup(TestCase):
     def test_saved_factory_and_preview(self):

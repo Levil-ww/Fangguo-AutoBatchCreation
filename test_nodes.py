@@ -130,7 +130,7 @@ class Nodes(TestCase):
         rules = morning_rules()
         items = pieces("双面格", "单件", 60) + pieces("防辣椒油", "单件", 40)
         batches, _, _ = plan(items, rules, now.replace(hour=8, minute=10))
-        self.assertEqual(len(rules), 4)
+        self.assertEqual(len(rules), 6)
         self.assertEqual([len(b) for _, b in batches], [50, 50])
 
     def test_oil_split_worker(self):

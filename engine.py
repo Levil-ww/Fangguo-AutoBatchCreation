@@ -37,7 +37,7 @@ class Rule:
             return "成品 · " + (self.batch_materials or "按材质分组")
         if (self.morning or self.node) and self.reason == "成品":
             return " · ".join(filter(None, ("成品", self.finished_kind)))
-        return " · ".join(filter(None, (self.reason, self.materials, self.colors if self.morning else "")))
+        return " · ".join(filter(None, (self.reason, self.materials, (self.colors or "不限颜色") if self.morning else "")))
 
     @property
     def layout(self):
@@ -70,7 +70,7 @@ class Rule:
         return (
             x.reason in self.reasons
             and x.material in self.materials.split(",")
-            and (self.node or x.color in self.colors.split(","))
+            and (self.node or (self.morning and not self.colors) or x.color in self.colors.split(","))
         )
 
 
@@ -277,11 +277,27 @@ class ShiftPlan:
 
 
 def morning_rules():
+    production = [("单件", "标准"), ("多件", "")]
     return [
-        Rule(materials=material, minimum=1, morning=True)
+        Rule(reason=kind, colors=colors, materials=material, minimum=1, morning=True)
+        for kind, colors in production
         for material in ("吸水皮革", "双面格,防辣椒油")
     ] + [Rule(reason="成品", materials="", colors="", minimum=1, morning=True, finished_kind=k)
          for k in ("单件", "多件")]
+
+
+def morning_order(groups, priority):
+    """同一紧急程度内按材质交错整单，保留每种材质内部的推单顺序。"""
+    lanes = defaultdict(list)
+    for group in groups:
+        material = frozenset(x.material for x in group)
+        lanes[priority(group)[0], material].append(group)
+    ranked = []
+    for (normal, _), lane in lanes.items():
+        for i, group in enumerate(lane):
+            # 取各组的相对中点，让数量少的材质也能分布到不同批次。
+            ranked.append((normal, (i + 0.5) / len(lane), group))
+    return [g for _, _, g in sorted(ranked, key=lambda row: row[:2])]
 
 
 def morning_batches(groups, rule):
@@ -467,19 +483,22 @@ def plan(items, rules, now, urgent=60, blocked=(), period=None, limits=None, mer
     for pool in sorted(pools, key=pool_order):
         n = pool[0] if isinstance(pool, tuple) else pool
         r = rules[n]
+        ordered = sorted(pools[pool], key=priority)
+        if r.morning and r.reason in PRODUCTION_KINDS and set(r.materials.split(",")) == {"双面格", OIL}:
+            ordered = morning_order(ordered, priority)
         if r.morning and r.reason == "单件":
-            batches.extend((n, b) for b in morning_batches(sorted(pools[n], key=priority), r))
+            batches.extend((n, b) for b in morning_batches(ordered, r))
             continue
         remaining = limits.get(pool, limits.get(n)) if limits is not None else None
         chosen = []
-        for g in sorted(pools[pool], key=priority):
+        for g in ordered:
             if remaining is not None:
                 if count(g) > remaining:
                     waiting.extend(g)
                     continue
                 remaining -= count(g)
             chosen.append(g)
-        if (not r.morning and not r.exceed and r.reason in ("多件", MIXED_KIND)
+        if (not r.exceed and r.reason in ("多件", MIXED_KIND)
                 and any(x.reason == "多件" for g in chosen for x in g)
                 and sum(count(g) for g in chosen) > r.target):
             batches.extend((n, batch) for batch in multi_batches(chosen, r.target))

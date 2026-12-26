@@ -22,6 +22,7 @@ class Followup(TestCase):
     def test_shift_labels(self):
         self.assertEqual([r.label for r in morning_rules()], [
             "单件 · 吸水皮革 · 标准", "单件 · 双面格,防辣椒油 · 标准",
+            "多件 · 吸水皮革 · 不限颜色", "多件 · 双面格,防辣椒油 · 不限颜色",
             "成品 · 单件", "成品 · 多件"])
         rules = followup_rules([Rule(reason="多件"), Rule(reason="成品")])
         self.assertEqual([r.label for r in rules], ["多件 · 双面格", "成品 · 按材质分组"])

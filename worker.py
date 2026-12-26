@@ -391,7 +391,7 @@ class Worker(QThread):
                     self.process_batches(production, rules, mode, key, now, period, live)
                     self.check()
                     items = []
-                    log("标准单件处理结束，查询货架成品")
+                    log("早班生产处理结束，查询货架成品")
                     if key:
                         rows = self.lookup(key, now, period)
                 self.erp.counts = None
@@ -537,8 +537,7 @@ class Worker(QThread):
             skipped.extend(excluded_orders)
             sizes = ["、".join(str(count(b)) for j, b in batches if j == i) or ("无" if i in results else "查询异常")
                      for i in range(len(rules))]
-            split = "   ".join(f"{name} {size}" for name, size in zip(
-                ("吸水皮革", rules[1].materials, "成品单件", "成品多件"), sizes))
+            split = "   ".join(f"{rule.label}：{size}" for rule, size in zip(rules, sizes))
             log("各批张数 · " + split)
         by_order = defaultdict(list)
         for x in items:

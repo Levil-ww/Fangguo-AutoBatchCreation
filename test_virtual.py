@@ -149,6 +149,22 @@ class VirtualRows(TestCase):
         source = source.replace("await verifySelection(true);", "")
         with sync_playwright() as pw:
             browser = pw.chromium.launch(channel="msedge")
+    def test_morning_multi_clears_color(self):
+        source = Path("factory.js").read_text(encoding="utf8")
+        source = source.replace("    const current=info();", "    return; const current=info();")
+        source = source.replace("    await clear(mat);", "    await clear(mat); return true;")
+        with sync_playwright() as pw:
+            browser = pw.chromium.launch(channel="msedge")
+            page = browser.new_page()
+            for previous in ("标准", "定制"):
+                page.set_content(f"""已选0条<div class="el-cascader"><input placeholder="材质/工艺"></div>
+                    <div class="el-select"><input placeholder="颜色"><span class="el-tag">{previous}
+                    <button class="el-tag__close" onclick="this.parentElement.remove()"></button></span></div>""")
+                args = dict(op="query", rule=dict(morning=True, reason="多件", colors=""))
+                self.assertEqual(page.evaluate("(" + source + ")", args), True)
+                self.assertEqual(page.locator(".el-tag").count(), 0)
+            browser.close()
+
             page = browser.new_page()
             page.set_content("""已选 0 条<div>
                 <button onclick="this.remove()">审核并生成批次</button>

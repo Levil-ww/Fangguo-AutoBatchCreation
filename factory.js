@@ -225,7 +225,7 @@ function fangguoPage(cmd) {
   }
   async function query(){
     if(selected()!==0)fail("请先取消页面上的订单勾选");
-    const morningProduction=cmd.rule.morning && cmd.rule.reason==="单件";
+    const morningProduction=cmd.rule.morning && ["单件","多件"].includes(cmd.rule.reason);
     const mat=material(),col=morningProduction || cmd.op==="options" ? color() : null;
     mat.dataset.fgMaterial="1";
     // 只撤销程序上次添加的早班标准筛选，保留人工选择。
@@ -306,7 +306,7 @@ function fangguoPage(cmd) {
     const catalog={materials:[],colors:[]};
     for(const [field,box,values] of [["材质",mat,cmd.rule.materials],["颜色",col,cmd.rule.colors]]){
       if(!box)continue;
-      if(!values && (cmd.rule.node || (cmd.rule.morning && cmd.rule.reason==="成品")))continue;
+      if(!values && (cmd.rule.node || cmd.rule.morning))continue;
       if(total()===0){
         await sleep(400);
         if(total()===0)return {rows:[],note:"搜索结果为零"};

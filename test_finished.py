@@ -72,7 +72,7 @@ class Finished(TestCase):
         self.assertEqual(list(cross_rule_orders({0:only,1:other})),[])
 
     def test_morning_dropdown(self):
-        single, multiple = morning_rules()[2:]
+        single, multiple = morning_rules()[-2:]
         self.assertEqual([single.finished_kind,multiple.finished_kind],["单件","多件"])
         self.assertTrue(all(not x.materials and not x.colors for x in (single,multiple)))
         self.assertEqual(followup_rules([single,multiple]),[self.r])
