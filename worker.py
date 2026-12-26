@@ -328,19 +328,12 @@ class Worker(QThread):
                 continue
             self.message.emit(f"同步批次号 · {day} 已审单 {len(rows)} 个条码")
             for job, codes in group:
-                numbers = {
-                    str(rows[code][2].get("batchNo") or "")
-                    for order, code in codes
-                    if code in rows and str(rows[code][0].get("tid")) == order
-                }
-                numbers.discard("")
-                if len(numbers) == 1:
-                    ready.append((job, numbers.pop()))
+                try:
+                    no = api.verify_codes(codes, rows)
+                except ValueError as ex:
+                    notes.append(f"记录 {job} · {ex}，未回填")
                 else:
-                    notes.append(
-                        f"记录 {job} · "
-                        + ("未查到批次号" if not numbers else "匹配到多个批次号，请人工补录")
-                    )
+                    ready.append((job, no))
         self.sync_ready.emit(ready, "；".join(notes))
 
     def execute(self, action, rules, mode, key, urgent, factory=None, choose=False,

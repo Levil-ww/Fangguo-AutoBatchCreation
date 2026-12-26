@@ -310,7 +310,7 @@ class ConnectedERP:
             raise ValueError("计划不一致")
         if not self.call("submit", allowSubmit=True, **args).get("clicked"):
             raise ValueError("提交状态未知")
-        error, rows = None, None
+        error = None
         for attempt in range(5):
             time.sleep(2)
             try:
@@ -321,21 +321,4 @@ class ConnectedERP:
             except Exception as ex:
                 error = ex
                 self.report(f"批次号核验 {attempt + 1}/5 未通过 · {str(ex)[:80]}")
-        self.report("批次号核验未通过，改用当日已审单兜底")
-        try:
-            rows = api.fetch(key, datetime.now(), self.check, True)
-        except InterruptedError:
-            raise
-        except Exception:
-            rows = rows or {}
-        orders = {x.order for x in b}
-        numbers = {
-            str(info.get("batchNo") or "")
-            for t, _, info, _ in rows.values()
-            if str(t.get("tid")) in orders and str(info.get("batchNo") or "")
-        }
-        if len(numbers) == 1:
-            no = numbers.pop()
-            self.report(f"兜底回填批次号 {no}")
-            return no
-        raise error
+        raise ValueError(f"整批核验失败，保留待核实锁定：{error}") from error

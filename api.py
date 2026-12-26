@@ -101,15 +101,39 @@ def enrich(items, rows, partners=None, batched=None):
     return checked
 
 
-def verify(batch, rows):
-    numbers = {
-        str(rows[x.code][2].get("batchNo") or "") for x in batch if x.code in rows
-    }
+def verify_codes(pairs, rows):
+    expected = {code: order for order, code in pairs}
+    if not expected or len(expected) != len(pairs) or not all(expected):
+        raise ValueError("计划为空或条码重复")
+    numbers = set()
+    for code, order in expected.items():
+        if code not in rows or str(rows[code][0].get("tid") or "") != order:
+            raise ValueError(f"订单或条码未匹配：{order} / {code}")
+        numbers.add(str(rows[code][2].get("batchNo") or "").strip())
     if len(numbers) != 1 or "" in numbers:
         raise ValueError("批次号未唯一匹配")
     no = numbers.pop()
-    if {c for c, (_, _, i, _) in rows.items() if str(i.get("batchNo")) == no} != {
-        x.code for x in batch
-    }:
+    actual = {c for c, (_, _, info, _) in rows.items()
+              if str(info.get("batchNo") or "").strip() == no}
+    if actual != expected.keys():
         raise ValueError("批次条码集合不一致")
     return no
+
+
+def verify(batch, rows):
+    return verify_codes([(x.order, x.code) for x in batch], rows)
+
+
+def recheck_selection(batch, before, after):
+    """等待人工确认期间，订单状态、件数或已建批情况变化时撤销。"""
+    def state(row):
+        trade, line, info, _ = row
+        return (str(trade.get("tid")), trade.get("num"), trade.get("cancelStatus"),
+                trade.get("dfStatus"), trade.get("lastLogisticsTime"), line.get("shipStatus"),
+                line.get("cancelStatus"), line.get("lockStatus"), line.get("refundStatus"),
+                info.get("batchNo"))
+    orders = {x.order for x in batch}
+    def relevant(rows):
+        return {code: state(row) for code, row in rows.items() if str(row[0].get("tid")) in orders}
+    if any(x.code not in after or str(after[x.code][0].get("tid")) != x.order for x in batch) or relevant(before) != relevant(after):
+        raise ValueError("确认期间订单状态或条码变化，请重新查询")
