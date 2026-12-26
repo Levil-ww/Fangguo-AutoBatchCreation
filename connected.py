@@ -78,6 +78,7 @@ class ConnectedERP:
         self.factory_changed = lambda _: None
         self.remember = lambda *_: None
         self.prepared = None
+        self.submit_until = None
         self.preview_finished = None
 
     def close(self):
@@ -294,20 +295,27 @@ class ConnectedERP:
         self.prepared = args
 
     def release(self, b):
-        """模拟演示勾选后取消勾选；真实提交路径不经过这里。"""
-        self.check()
-        self.stage = "取消模拟勾选"
+        """仅限尚未发送提交指令的本轮勾选，停止时也要允许清理。"""
+        self.stage = "撤销本批勾选"
         if not self.call("release", codes=[x.code for x in b]).get("released"):
             raise ValueError("未取消勾选")
         self.prepared = None
 
     def submit(self, b, key):
-        self.check()
+        try:
+            self.check()
+            if self.submit_until and datetime.now() >= self.submit_until:
+                raise InterruptedError("已到提交截止时间")
+        except InterruptedError:
+            self.release(b)
+            raise
         self.stage = "提交并核验批次"
         args = self.prepared
         self.prepared = None
         if not args or args["codes"] != [x.code for x in b]:
             raise ValueError("计划不一致")
+        if self.submit_until:
+            args["submitUntil"] = int(self.submit_until.timestamp() * 1000)
         if not self.call("submit", allowSubmit=True, **args).get("clicked"):
             raise ValueError("提交状态未知")
         error = None

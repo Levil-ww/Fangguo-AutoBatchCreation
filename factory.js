@@ -557,8 +557,21 @@ function fangguoPage(cmd) {
       return await uncheck(cmd.codes||[]);
     }
     if(cmd.op==="submit"){
-      await verifySelection();
-      click(one(all("button").filter(b=>text(b)==="审核并生成批次"),"审核按钮不唯一"));
+      let submit;
+      try{
+        await verifySelection();
+        submit=one(all("button").filter(b=>text(b)==="审核并生成批次"),"审核按钮不唯一");
+        if(submit.disabled)fail("审核按钮不可用");
+        if(cmd.submitUntil && Date.now()>=cmd.submitUntil)fail("已到提交截止时间");
+      }catch(error){
+        try{
+          if(selected()!==0)await uncheck(cmd.codes);
+        }catch(cleanup){
+          fail(error.message+"；撤销失败，请人工核对："+cleanup.message);
+        }
+        fail(error.message+"；未点击审核，已撤销勾选");
+      }
+      click(submit);
       return {clicked:true};
     }
     fail("未知操作");

@@ -816,8 +816,39 @@ class Window(QWidget):
         self.worker.reply.set()
 
     def ask(self, desc):
-        self.worker.accept = confirm(self, "确认真实审核并建批？", desc)
-        self.worker.reply.set()
+        previous = self.tabs.currentIndex()
+        self.worker.decision = "stop"
+        try:
+            self.tabs.setCurrentIndex(self.factory_tab)
+            box = QMessageBox(self)
+            box.setWindowTitle("半自动 · 请核对 ERP 已选订单")
+            box.setTextFormat(Qt.PlainText)
+            summary, _, details = desc.partition("\n\n")
+            box.setText(summary)
+            box.setInformativeText("确认后将真实审核建批。跳过仅影响本轮，停止将结束调度。")
+            box.setDetailedText("订单号 / 条码 / 张数\n" + details)
+            submit = box.addButton("确认建批", QMessageBox.AcceptRole)
+            skip = box.addButton("跳过本批", QMessageBox.ActionRole)
+            stop = box.addButton("停止全部任务", QMessageBox.RejectRole)
+            box.setDefaultButton(stop)
+            box.setEscapeButton(stop)
+            timer = QTimer(box)
+            def expire():
+                if (self.worker.stop.is_set() or self.worker.pause.is_set()
+                        or datetime.now() >= self.worker.confirm_until):
+                    box.reject()
+            timer.timeout.connect(expire)
+            timer.start(300)
+            box.exec()
+            timer.stop()
+            if box.clickedButton() is submit:
+                self.worker.decision = "submit"
+            elif box.clickedButton() is skip:
+                self.worker.decision = "skip"
+            box.deleteLater()
+        finally:
+            self.tabs.setCurrentIndex(previous)
+            self.worker.reply.set()
 
     def update_execute_button(self):
         self.manual_quantity.setVisible(self.mode.currentIndex() == 0 and
@@ -910,7 +941,10 @@ class Window(QWidget):
         action = "morning" if t["group"] == 0 else ("run" if mode else "node")
         probe = not manual and t["kind"] in (1, 2) and now.strftime("%H:%M") < t["end"]
         window = not manual and action == "morning" and t["kind"] == 3
-        self.start(action, plan.boot, rules, t["minimum"] if probe else 0, t["end"] if probe or window else "")
+        deadline = t["end"] if probe or window else ""
+        if not manual and t["id"] == "last":
+            deadline = min(deadline or "17:00", "17:00")
+        self.start(action, plan.boot, rules, t["minimum"] if probe else 0, deadline)
 
     def end_daily(self):
         self.stop()

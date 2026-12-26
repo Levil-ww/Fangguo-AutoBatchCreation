@@ -180,6 +180,8 @@ class Worker(QThread):
         self.deadline = None
         self.scheduled = False
         self.batch_rows = {}
+        self.skipped_batches = 0
+        self.verified_codes = set()
         self.root = root
         self.queue = queue.Queue()
         self.stop = threading.Event()
@@ -358,6 +360,8 @@ class Worker(QThread):
                          if morning_minimum or deadline else None)
         self.expired = False
         self.plan_detail = ""
+        self.skipped_batches = 0
+        self.verified_codes.clear()
         if action == "login":
             self.erp.login()
             if "已登录" not in self.refresh_session():
@@ -652,10 +656,24 @@ class Worker(QThread):
         self.plan_detail = f" · 计划 {len(batches)} 批 {sum(count(b) for _, b in batches)} 张"
         if conflicts:
             self.plan_detail += f" · 条码冲突暂缓 {len(conflicts)} 单"
+        if mode:
+            planned = {x.code for _, batch in batches for x in batch}
+            detail = (f"已核实 {len(self.verified_codes)} 张 · 计划内未提交 {len(planned - self.verified_codes)} 张"
+                      f" · 人工跳过 {self.skipped_batches} 批")
+            self.plan_detail += " · " + detail
+            queried = {x.code for group in results.values() for x in group if x.code}
+            unplanned = queried - planned
+            unexplained = (planned - queried) | (self.verified_codes - planned)
+            detail = (f"查询去重 {len(queried)} 张 · {detail} · 未入计划 {len(unplanned)} 张"
+                      f" · 计划或核实超出范围 {len(unexplained)} 张")
+            self.summary.emit(detail)
+            log(detail)
+            if unexplained:
+                raise ValueError("对账异常，请检查条码：" + "、".join(sorted(unexplained)[:10]))
         if failed or self.unread_batches:
             self.plan_detail += "（部分跳过）"
             message = f"本轮跳过 {failed} 条规则、{self.unread_batches} 个批次，详见日志"
-            self.summary.emit(message)
+            self.summary.emit((detail + " · " if mode else "") + message)
             log(message)
         log("本轮已完成" if mode else "预览完成，未提交审核")
 
@@ -708,7 +726,12 @@ class Worker(QThread):
             self.check()
             displayed = id(b) in self.batch_rows
             try:
-                self.process_one(index, b, rules, mode, key, now, period, live, preview_rows)
+                if self.process_one(index, b, rules, mode, key, now, period, live, preview_rows) is False:
+                    self.skipped_batches += 1
+                    self.message.emit(f"人工跳过本批 {count(b)} 张，已撤销勾选")
+                    if displayed:
+                        self.batch_status(b, "人工跳过")
+                    continue
             except (IncompleteList, OrderChanged, FilterError) as ex:
                 changed = isinstance(ex, OrderChanged)
                 if (changed or isinstance(ex, FilterError)) and mode:
@@ -727,7 +750,8 @@ class Worker(QThread):
                     self.result.emit(index, None, status, detail)
                 continue
             except MorningEnded:
-                self.batch_status(b, "早班截止", "")
+                if displayed:
+                    self.batch_status(b, "任务截止", "")
                 raise
             except Exception as ex:
                 if displayed:
@@ -765,31 +789,52 @@ class Worker(QThread):
             if r.node or r.morning:
                 self.simulated.update(x.code for x in b)
             return
-        if mode == 1:
-            self.reply.clear()
-            self.ask.emit(
-                desc
-                + "\n\n"
-                + "\n".join(f"{x.order}  /  {x.code}  /  {x.qty} 张" for x in b)
-            )
-            while not self.reply.wait(0.2):
-                self.check()
-            if not self.accept:
-                raise InterruptedError("取消本轮提交")
         self.check()
         rows = api.fetch(key, now, self.check, period=period)
+        until = (now + timedelta(days=1)).replace(hour=0, minute=0, second=0, microsecond=0)
+        if not self.scheduled and r.morning and shift_action(now) == "morning":
+            until = datetime.combine(now.date(), datetime.strptime(MORNING_END, "%H:%M").time())
+        self.confirm_until = min(until, self.deadline or until)
+        self.erp.submit_until = self.confirm_until
         self.erp.prepare(r, b, rows)
-        if self.deadline and datetime.now() >= self.deadline:
-            self.erp.release(b)
-            raise MorningEnded
-        if (
-            now.date() != datetime.now().date()
-            or (not self.scheduled and r.morning and shift_action(now) == "morning" and shift_action(datetime.now()) != "morning")
-            or self.pause.is_set()
-            or self.stop.is_set()
-        ):
-            raise InterruptedError("计划失效，请重新运行")
-        job = self.store.record(r, b, factory=self.factory_id)
+        job = None
+        try:
+            self.check_prepared(now, r)
+            if mode == 1:
+                self.decision = "stop"
+                self.reply.clear()
+                self.ask.emit(
+                    desc + f"\n工厂 {self.factory_id} · 已核对 {len(b)} 个条码及排版"
+                    + "\n\n" + "\n".join(f"{x.order}  /  {x.code}  /  {x.qty} 张" for x in b)
+                )
+                while not self.reply.wait(0.2):
+                    self.check_prepared(now, r)
+                self.check_prepared(now, r)
+                if self.decision == "skip":
+                    return False
+                if self.decision != "submit":
+                    raise InterruptedError("取消本轮提交")
+                fresh = api.fetch(key, now, lambda: self.check_prepared(now, r), period=period)
+                api.recheck_selection(b, rows, fresh)
+            self.check_prepared(now, r)
+            job = self.store.record(r, b, factory=self.factory_id)
+        finally:
+            # 一旦进入待核实状态，不得把可能已经提交的批次当作未提交清理。
+            if job is None:
+                try:
+                    self.erp.release(b)
+                except Exception as ex:
+                    raise RuntimeError(f"撤销失败，请人工核对 ERP 剩余勾选：{ex}") from ex
         no = self.erp.submit(b, key)
         self.store.finish(job, no)
+        self.verified_codes.update(x.code for x in b)
         log("已核实批次 " + no)
+
+    def check_prepared(self, now, rule):
+        current = datetime.now()
+        if self.deadline and current >= self.deadline:
+            raise MorningEnded
+        if (now.date() != current.date() or self.pause.is_set() or self.stop.is_set()
+                or (not self.scheduled and rule.morning and shift_action(now) == "morning"
+                    and shift_action(current) != "morning")):
+            raise InterruptedError("计划失效，请重新运行")

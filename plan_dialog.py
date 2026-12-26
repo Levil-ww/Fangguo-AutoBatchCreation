@@ -193,6 +193,8 @@ class PlanDialog(QDialog):
         rules = resolve(t, self.owner.rules, self.owner.morning)
         source = {0: "建批规则 → 早班规则", 5: "编辑任务 → 自定义规则"}.get(t["group"], "建批规则 → 后续规则")
         lines = [f'{t["name"]} · 规则预览（修改位置：{source}）']
+        if t["id"] == "last":
+            lines.append("尾班定时任务最迟 17:00 停止新提交，不自动补跑。未满最低张数的余单请人工处理。")
         lines.extend(rule_details(r) for r in rules)
         if any(r.reason in ("多件", MIXED_KIND) and not r.exceed for r in rules):
             lines.append("含多件的生产组超目标时按整单均分，拆出的小批可低于最低张数。")
