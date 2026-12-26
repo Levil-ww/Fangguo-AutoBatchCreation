@@ -18,6 +18,16 @@ class OrderChanged(ValueError):
     """Only raised by the comparison before any barcode is selected."""
 
 
+class FilterError(ValueError):
+    """复查时未能确认筛选结果，不能据此判断订单已变化。"""
+
+
+def scoped_rows(rows, reason):
+    # 多件和成品的挂起原因可能同时命中，按商品类型分流，不把成品带入生产。
+    other = "半成品" if reason == "成品" else "成品"
+    return [d for d in rows if d.get("商品类型") != other]
+
+
 def check_batch(batch, fresh):
     planned = {item.code: item for item in batch}
     if not planned or len(planned) != len(batch):
@@ -210,7 +220,7 @@ class ConnectedERP:
         self.check()
         if reply.get("catalog"):
             self.remember(r.reason, r.materials, reply["catalog"])
-        data = reply["rows"]
+        data = scoped_rows(reply["rows"], r.reason)
         self.empty_reason = reply.get("note", "")
         self.counts = (len({d["订单号"] for d in data}), len({d["条码"] for d in data}))
         self.report(
@@ -225,7 +235,8 @@ class ConnectedERP:
             self.check()
             reply = self.call("query", rule=asdict(r))
             self.check()
-            data = reply["rows"]
+            data = scoped_rows(reply["rows"], r.reason)
+            self.empty_reason = reply.get("note", "")
             self.counts = (len({d["订单号"] for d in data}), len({d["条码"] for d in data}))
         items = parse(data, r.reason, api_rows, partners, batched)
         if r.reason == "成品" and api_rows is None and any(
@@ -235,7 +246,7 @@ class ConnectedERP:
             self.check()
             retry = self.call("query", rule=asdict(r))
             self.check()
-            data = retry["rows"]
+            data = scoped_rows(retry["rows"], r.reason)
             self.empty_reason = retry.get("note", "")
             items = parse(data, r.reason, partners=partners, batched=batched)
             self.counts = (len({x.order for x in items}), len(items))
@@ -257,7 +268,14 @@ class ConnectedERP:
 
     def prepare(self, r, b, api_rows):
         self.prepared = None
-        fresh = self.query(r, api_rows)
+        try:
+            fresh = self.query(r, api_rows)
+        except ValueError as ex:
+            if str(ex).startswith(("搜索未响应","搜索结果未加载","材质筛选未清空","材质选项与订单明细不一致")):
+                raise FilterError(f"筛选复查失败 · {ex}") from ex
+            raise
+        if not fresh and getattr(self, "empty_reason", "").startswith(("材质无匹配项","颜色无匹配项","搜索结果为零")):
+            raise FilterError(f"筛选复查失败 · 目标 {r.label} · {self.empty_reason}")
         check_batch(b, fresh)
         codes = [x.code for x in b]
         self.check()

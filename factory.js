@@ -32,14 +32,31 @@ function fangguoPage(cmd) {
   const total=()=>Number(document.body.innerText.match(/全部结果\s*[(（]\s*(\d+)\s*条/)?.[1]??-1);
   const busy=()=>all(".el-loading-mask,.el-button.is-loading").length;
   async function search(){
-    const button=one(all("button").filter(b=>text(b)==="搜索"),"无法定位搜索按钮");
-    let responded=false;
-    const observer=new PerformanceObserver(list=>{if(list.getEntries().some(x=>["fetch","xmlhttprequest"].includes(x.initiatorType)))responded=true});
-    observer.observe({entryTypes:["resource"]});
-    try{
-      click(button);
-      await wait(()=>busy()||responded,"搜索未响应");
-    }finally{observer.disconnect()}
+    for(let attempt=0;attempt<2;attempt++){
+      guard();
+      await wait(()=>!busy(),"搜索结果未加载",12000);
+      const button=one(all("button").filter(b=>text(b)==="搜索"),"无法定位搜索按钮");
+      let loading=false, changed=false, responded=false;
+      const start=performance.now(), before=total();
+      const observer=new PerformanceObserver(list=>{
+        if(list.getEntries().some(x=>x.startTime>=start && ["fetch","xmlhttprequest"].includes(x.initiatorType)))responded=true;
+      });
+      const render=new MutationObserver(records=>{
+        if(busy())loading=true;
+        if(records.some(r=>r.target.parentElement?.closest(".order-review-table-wrap") ||
+            r.target.matches?.(".order-review-table-wrap")))changed=true;
+      });
+      observer.observe({entryTypes:["resource"]});
+      render.observe(document.body,{subtree:true,childList:true,characterData:true,attributes:true,attributeFilter:["class"]});
+      try{
+        click(button);
+        await wait(()=>loading||busy()||(responded&&(changed||before!==total())),"搜索未响应");
+        break;
+      }catch(e){
+        if(e.message!=="搜索未响应"||attempt)throw e;
+        await sleep(500);
+      }finally{observer.disconnect();render.disconnect()}
+    }
     await sleep(850);
     await wait(()=>!busy()&&total()>=0,"搜索结果未加载",12000);
     guard();
@@ -61,6 +78,23 @@ function fangguoPage(cmd) {
       click(close);await sleep(130);
     }
     fail("筛选项过多");
+  }
+  async function resetMaterial(){
+    const box=material();
+    box.dispatchEvent(new MouseEvent("mouseenter"));
+    await sleep(150);
+    const reset=all(".el-cascader__clear-icon,.el-input__clear",box)[0];
+    if(reset){click(reset);await sleep(250)}
+    await clear(material());
+    const input=material().querySelector(".el-cascader__search-input");
+    if(input?.value){
+      input.value="";
+      input.dispatchEvent(new Event("input",{bubbles:true}));
+      input.blur();
+    }
+    await sleep(300);
+    if(all(".el-tag",material()).length||material().querySelector(".el-cascader__search-input")?.value)
+      fail("材质筛选未清空");
   }
   async function choose(box,values,isMat){
     const open=()=>all(isMat?".el-cascader-menu:first-child .el-cascader-node":".el-select-dropdown__item");
@@ -111,6 +145,10 @@ function fangguoPage(cmd) {
     return all(".virtual-table-row-tr",root).filter(r=>r.getBoundingClientRect().bottom>0).map(el=>{
       const d={};
       h.forEach((k,i)=>{if(columns.includes(k))d[k]=text(el.children[i]).replace(/\s/g,"")});
+      if(["多件成品","成品多件"].includes(d.挂起状态) && ["多","多件"].includes(d.单多)){
+        if(d.商品类型==="成品")d.挂起状态="成品";
+        if(d.商品类型==="半成品" && d.单多==="多件")d.挂起状态="多件";
+      }
       // 与 order_rows.parse 一致：虚拟行重绘时，组合标签可能变回该行的单多类型。
       // 必须在快照比较前处理，查询、勾选和提交复核共用此入口。
       if(d.商品类型==="半成品" && ["镜面皮革","镜面皮革卷材","pu防水"].includes(d.材质)
@@ -253,18 +291,20 @@ function fangguoPage(cmd) {
     const morningProduction=cmd.rule.morning && ["单件","多件"].includes(cmd.rule.reason);
     const mat=material(),col=morningProduction || cmd.op==="options" ? color() : null;
     mat.dataset.fgMaterial="1";
-    // 只撤销程序上次添加的早班标准筛选，保留人工选择。
+    // 只撤销程序上次添加的早班颜色筛选，保留人工选择。
     const previous=document.querySelector('[data-fg-auto-standard="1"]');
     if(previous){
       const tags=all(".el-tag",previous);
-      if(!col && tags.length===1 && text(tags[0])==="标准")await clear(previous);
+      const expected=(previous.dataset.fgAutoColors || "标准").split(",");
+      if(!col && tags.length && tags.every(t=>expected.includes(text(t))))await clear(previous);
+      delete previous.dataset.fgAutoColors;
       delete previous.dataset.fgAutoStandard;
     }
     if(col){
       col.dataset.fgColor="1";
       await clear(col);
     }
-    await clear(mat);
+    await resetMaterial();
     if(cmd.rule.node || cmd.rule.morning){
       const selectors=all(".el-select");
       const single=selectors.find(e=>e.dataset.fgKind||text(e)==="单/多件"||e.querySelector('input[placeholder="单/多件"]'))
@@ -319,7 +359,7 @@ function fangguoPage(cmd) {
         await sleep(500);
         if(total()===0)return result;
       }
-      const picked=await choose(mat,cmd.rule.materials.split(",").filter(Boolean),true);
+      const picked=await choose(material(),cmd.rule.materials.split(",").filter(Boolean),true);
       result.materials=[...new Set(picked.options)];
       if(picked.matched.length){
         await search();
@@ -336,12 +376,22 @@ function fangguoPage(cmd) {
         await sleep(400);
         if(total()===0)return {rows:[],note:"搜索结果为零"};
       }
-      if(field==="颜色" && morningProduction)box.dataset.fgAutoStandard="1";
-      const {matched,options}=await choose(box,values.split(","),field==="材质");
+      if(field==="颜色" && morningProduction){
+        box.dataset.fgAutoStandard="1";
+        box.dataset.fgAutoColors=values;
+      }
+      const isMat=field==="材质", targets=values.split(",").filter(Boolean);
+      let {matched,options}=await choose(isMat?material():box,targets,isMat);
+      if(isMat && targets.length && !matched.length){
+        await resetMaterial();
+        await search();
+        if(total()===0)return {catalog,rows:[],note:"材质无匹配项，重查结果为空"};
+        ({matched,options}=await choose(material(),targets,true));
+      }
       catalog[field==="材质"?"materials":"colors"]=options;
       if(!matched.length){
         const rows=await read();
-        if(rows.some(r=>values.split(",").includes(r[field])))fail(field+"选项与订单明细不一致，请重新查询");
+        if(rows.some(r=>targets.includes(r[field])))fail(field+"选项与订单明细不一致，请重新查询");
         return {catalog,rows:[],note:field+"无匹配项，可选："+options.join("、")};
       }
       await search();

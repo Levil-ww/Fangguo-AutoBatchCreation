@@ -1,7 +1,7 @@
 import threading, queue, traceback
 from PySide6.QtCore import QThread, Signal
 from engine import *
-from connected import ConnectedERP, ConnectionLost, IncompleteList, OrderChanged
+from connected import ConnectedERP, ConnectionLost, IncompleteList, OrderChanged, FilterError
 import api
 
 
@@ -618,9 +618,9 @@ class Worker(QThread):
             displayed = id(b) in self.batch_rows
             try:
                 self.process_one(index, b, rules, mode, key, now, period, live, preview_rows)
-            except (IncompleteList, OrderChanged) as ex:
+            except (IncompleteList, OrderChanged, FilterError) as ex:
                 changed = isinstance(ex, OrderChanged)
-                if changed and mode:
+                if (changed or isinstance(ex, FilterError)) and mode:
                     if displayed:
                         self.batch_status(b, "执行异常", " · " + str(ex))
                     raise
@@ -628,10 +628,12 @@ class Worker(QThread):
                 self.unread_batches += 1
                 detail = f"{rules[index].label} · {ex}，本批跳过 {count(b)} 张"
                 self.message.emit(detail)
+                status = "筛选异常 · 已跳过" if isinstance(ex, FilterError) else (
+                    "订单变化 · 已跳过" if changed else "列表未读全")
                 if displayed:
-                    self.batch_status(b, "订单变化 · 已跳过" if changed else "列表未读全", " · " + detail)
+                    self.batch_status(b, status, " · " + detail)
                 elif not oil_rule(rules[index]):
-                    self.result.emit(index, None, "订单变化 · 已跳过" if changed else "列表未读全，部分或全部跳过", detail)
+                    self.result.emit(index, None, status, detail)
                 continue
             except MorningEnded:
                 self.batch_status(b, "早班截止", "")

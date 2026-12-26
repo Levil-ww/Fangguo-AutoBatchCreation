@@ -52,6 +52,20 @@ class OrderChanges(TestCase):
         self.erp.query.assert_called_once()
         self.erp.call.assert_not_called()
 
+    def test_missing_filter_is_not_reported_as_missing_orders(self):
+        self.erp.call.return_value = dict(rows=[], note="材质无匹配项，可选：镜面皮革")
+        self.run_batches([self.batch])
+        self.assertEqual(self.w.unread_batches,1)
+        self.assertIn("筛选复查失败"," ".join(self.messages))
+        self.assertNotIn("缺少 26 个计划条码"," ".join(self.messages))
+        self.assertEqual([c.args[0] for c in self.erp.call.call_args_list],["query"])
+
+    def test_search_timeout_never_selects_real_orders(self):
+        self.erp.query = Mock(side_effect=ValueError("搜索未响应"))
+        with patch("worker.api.fetch",return_value={}), self.assertRaisesRegex(ValueError,"筛选复查失败"):
+            self.run_batches([self.batch],2)
+        self.erp.call.assert_not_called()
+
     def test_record_failure_releases_preview(self):
         self.erp.query = Mock(return_value=self.batch)
         with patch.object(self.w.store, "record", side_effect=ValueError("记录失败")):

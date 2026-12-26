@@ -4,6 +4,49 @@ from playwright.sync_api import sync_playwright
 
 
 class VirtualRows(TestCase):
+    def test_search_retry_and_stale_material_list(self):
+        source = Path("factory.js").read_text(encoding="utf8")
+        source = source.replace("    const current=info();", "    return; const current=info();")
+        source = source.replace(',"搜索未响应");', ',"搜索未响应",300);')
+        source = source.replace("return {catalog,rows:await read()};", "return {catalog,rows:[]};")
+        with sync_playwright() as pw:
+            browser = pw.chromium.launch(channel="msedge")
+            page = browser.new_page()
+            page.set_content("""已选0条 全部结果(51条)
+                <div class="el-cascader"><input placeholder="材质/工艺">
+                  <input class="el-cascader__search-input" value="镜面" onclick="menu.hidden=false">
+                  <span class="el-tag">镜面皮革<button class="el-tag__close" onclick="this.parentElement.remove()">x</button></span>
+                </div>
+                <button>未审核</button><label><input type="checkbox">正常单(1)</label>
+                <label><input type="checkbox" checked>单件(51)</label>
+                <button id="search">搜索</button>
+                <div><div id="menu" hidden class="el-cascader-menu">
+                  <button class="el-cascader-node" onclick="window.picked=this.innerText">镜面皮革</button>
+                </div></div>
+                <script>
+                window.calls=0;
+                document.body.onmousedown=()=>menu.hidden=true;
+                search.onclick=()=>{
+                  calls++;
+                  if(calls===1||window.ignore)return;
+                  search.className='el-button is-loading';
+                  setTimeout(()=>{
+                    search.className='';
+                    if(calls===3)menu.firstElementChild.innerText='双面格';
+                  },90);
+                };
+                </script>""")
+            args = dict(op="query", rule=dict(node=True,reason="单件",materials="双面格",colors=""))
+            result = page.evaluate("("+source+")",args)
+            self.assertEqual(result.get("catalog",{}).get("materials"), ["双面格"], result)
+            self.assertEqual(page.evaluate("[calls,picked]"),[4,"双面格"])
+            self.assertEqual(page.locator(".el-tag").count(),0)
+            self.assertEqual(page.locator(".el-cascader__search-input").input_value(),"")
+            page.evaluate("window.ignore=true;calls=0")
+            self.assertIn("搜索未响应",page.evaluate("("+source+")",args)["error"])
+            self.assertEqual(page.evaluate("calls"),2)
+            browser.close()
+
     def test_mixed_status_during_scroll(self):
         source = Path("factory.js").read_text(encoding="utf8")
         source = source.replace("  async function run(){", "  async function run(){return {rows:await snapshot()};")
@@ -20,9 +63,9 @@ class VirtualRows(TestCase):
             const root=document.querySelector('.vue-recycle-scroller');
             function paint(){
               const row=(n,status)=>'<div style="position:absolute;top:100px" class="virtual-table-row-tr">'+
-                [n,'时间','订单'+n,'16103245930'+n,window.mat,'定制','未审核',status,window.kind,'半成品']
+                [n,'时间','订单'+n,'16103245930'+n,window.mat,'定制','未审核',status,window.kind,window.product||'半成品']
                 .map(v=>'<span>'+v+'</span>').join('')+'</div>';
-              document.querySelector('#data').innerHTML=row(1,root.scrollTop?window.after:'多件单件')+
+              document.querySelector('#data').innerHTML=row(1,root.scrollTop?window.after:(window.initial||'多件单件'))+
                 (root.scrollTop?row(2,window.kind):'');
             }
             root.onscroll=paint;
@@ -38,6 +81,16 @@ class VirtualRows(TestCase):
                         self.assertEqual([r["挂起状态"] for r in result["rows"]], [kind,kind])
                     else:
                         self.assertIn("挂起状态", result["error"])
+            for product, initial, after, expected in [
+                    ("成品","多件成品","成品","成品"),("成品","成品","多件成品","成品"),
+                    ("半成品","多件成品","多件","多件"),("半成品","多件成品","成品",None)]:
+                page.evaluate("""([p,i,a])=>{window.product=p;window.initial=i;window.after=a;
+                              window.kind='多件';root.scrollTop=0;paint()}""",[product,initial,after])
+                result = page.evaluate("(" + source + ")", dict(op="read"))
+                if expected:
+                    self.assertEqual(result["rows"][0]["挂起状态"],expected)
+                else:
+                    self.assertIn("挂起状态", result["error"])
             browser.close()
 
     def test_recover_and_fail_closed(self):
@@ -170,7 +223,7 @@ class VirtualRows(TestCase):
     def test_normal_query_color_cleanup(self):
         source = Path("factory.js").read_text(encoding="utf8")
         source = source.replace("    const current=info();", "    return; const current=info();")
-        source = source.replace("    await clear(mat);", "    await clear(mat); return true;")
+        source = source.replace("    await resetMaterial();", "    await resetMaterial(); return true;")
         with sync_playwright() as pw:
             browser = pw.chromium.launch(channel="msedge")
             page = browser.new_page()
@@ -188,7 +241,7 @@ class VirtualRows(TestCase):
     def test_morning_multi_clears_color(self):
         source = Path("factory.js").read_text(encoding="utf8")
         source = source.replace("    const current=info();", "    return; const current=info();")
-        source = source.replace("    await clear(mat);", "    await clear(mat); return true;")
+        source = source.replace("    await resetMaterial();", "    await resetMaterial(); return true;")
         with sync_playwright() as pw:
             browser = pw.chromium.launch(channel="msedge")
             page = browser.new_page()

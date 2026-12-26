@@ -13,6 +13,18 @@ RULES = followup_rules([Rule(reason="多件",minimum=1),Rule(reason="成品", mi
 
 
 class Split(TestCase):
+    def test_mixed_product_types_in_same_search(self):
+        e = ConnectedERP(Mock(),Mock(),Mock(),Mock())
+        e.period = (NOW.replace(hour=0),NOW)
+        e.call = Mock(return_value=dict(rows=[PROD,FIN]))
+        production = e.query(RULES[0])
+        finished = e.query(RULES[1])
+        self.assertEqual([x.code for x in production],[PROD["条码"]])
+        self.assertEqual([x.code for x in finished],[FIN["条码"]])
+        batches, waiting, skipped = plan(production+finished,RULES,NOW)
+        self.assertEqual([(i,b[0].code) for i,b in batches],[(0,PROD["条码"]),(1,FIN["条码"])])
+        self.assertFalse(waiting or skipped)
+
     def test_shift(self):
         self.assertEqual(shift_action(NOW.replace(hour=8,minute=29,second=59)),"morning")
         self.assertEqual(shift_action(NOW.replace(hour=8,minute=30)),"run")
@@ -85,7 +97,7 @@ class Split(TestCase):
 
     def test_pu_mixed_query_prepare(self):
         from engine import production_rules
-        rule, = production_rules([Rule(materials="pu防水,镜面皮革,镜面皮革卷材")])
+        rule, = production_rules([Rule(materials="pu防水,镜面皮革,镜面皮革卷材", minimum=1)])
         e = ConnectedERP(Mock(),Mock(),Mock(),Mock())
         e.ensure_scope = Mock()
         e.period = (NOW.replace(hour=0), NOW)
