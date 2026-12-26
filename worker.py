@@ -1,7 +1,7 @@
 import threading, queue, traceback
 from PySide6.QtCore import QThread, Signal
 from engine import *
-from connected import ConnectedERP, ConnectionLost, IncompleteList
+from connected import ConnectedERP, ConnectionLost, IncompleteList, OrderChanged
 import api
 
 
@@ -558,7 +558,8 @@ class Worker(QThread):
         )
         if any(x.deadline is None for x in items):
             log("部分订单无承诺时间，按推送时间排序。")
-        self.process_batches(remaining, rules, mode, key, now, period, live)
+        self.process_batches(remaining, rules, mode, key, now, period, live,
+                             preview_rows=rows if live and not mode and rows else None)
         self.plan_detail = f" · 计划 {len(batches)} 批 {sum(count(b) for _, b in batches)} 张"
         if failed or self.unread_batches:
             self.plan_detail += "（部分跳过）"
@@ -611,21 +612,26 @@ class Worker(QThread):
         rows[n] = (name, counts, status, note + detail)
         self.finished_rows.emit(i, rows.copy())
 
-    def process_batches(self, batches, rules, mode, key, now, period, live):
+    def process_batches(self, batches, rules, mode, key, now, period, live, preview_rows=None):
         for index, b in batches:
             self.check()
             displayed = id(b) in self.batch_rows
             try:
-                self.process_one(index, b, rules, mode, key, now, period, live)
-            except IncompleteList as ex:
+                self.process_one(index, b, rules, mode, key, now, period, live, preview_rows)
+            except (IncompleteList, OrderChanged) as ex:
+                changed = isinstance(ex, OrderChanged)
+                if changed and mode:
+                    if displayed:
+                        self.batch_status(b, "执行异常", " · " + str(ex))
+                    raise
                 # 仅重新查询阶段允许跳过，勾选、提交或核验异常仍中止。
                 self.unread_batches += 1
                 detail = f"{rules[index].label} · {ex}，本批跳过 {count(b)} 张"
                 self.message.emit(detail)
                 if displayed:
-                    self.batch_status(b, "列表未读全", " · " + detail)
+                    self.batch_status(b, "订单变化 · 已跳过" if changed else "列表未读全", " · " + detail)
                 elif not oil_rule(rules[index]):
-                    self.result.emit(index, None, "列表未读全，部分或全部跳过", detail)
+                    self.result.emit(index, None, "订单变化 · 已跳过" if changed else "列表未读全，部分或全部跳过", detail)
                 continue
             except MorningEnded:
                 self.batch_status(b, "早班截止", "")
@@ -637,7 +643,7 @@ class Worker(QThread):
             if displayed:
                 self.batch_status(b, "示例" if not live else ("已模拟" if not mode else "已核实"))
 
-    def process_one(self, index, b, rules, mode, key, now, period, live):
+    def process_one(self, index, b, rules, mode, key, now, period, live, preview_rows=None):
         log = self.message.emit
         if self.deadline and datetime.now() >= self.deadline:
             raise MorningEnded
@@ -648,11 +654,21 @@ class Worker(QThread):
         if mode == 0:
             if live:
                 # 模拟也走完整勾选与排版，但绝不调用 submit（页面层另有 allowSubmit 硬闸）。
-                self.erp.prepare(r, b, None)
+                try:
+                    self.erp.prepare(r, b, preview_rows)
+                except OrderChanged as ex:
+                    log(f"{ex}，尚未勾选，重新查询一次")
+                    self.check()
+                    if self.deadline and datetime.now() >= self.deadline:
+                        raise MorningEnded
+                    self.erp.prepare(r, b, preview_rows)
+                    log("复查与原计划一致，继续模拟")
                 log("模拟已勾选条码并设置排版，未提交审核")
-            self.store.record(r, b, "模拟" if live else "演示")
-            if live:
-                self.erp.release(b)
+            try:
+                self.store.record(r, b, "模拟" if live else "演示")
+            finally:
+                if live:
+                    self.erp.release(b)
             if r.node or r.morning:
                 self.simulated.update(x.code for x in b)
             return

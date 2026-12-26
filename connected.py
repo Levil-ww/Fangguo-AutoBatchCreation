@@ -1,5 +1,5 @@
 import time, queue
-from dataclasses import asdict
+from dataclasses import asdict, fields
 from datetime import datetime
 from order_rows import parse, gaps, incomplete_orders
 from engine import Rule, MIXED_KIND
@@ -12,6 +12,45 @@ class ConnectionLost(RuntimeError):
 
 class IncompleteList(ValueError):
     """查询阶段重复缺行，尚未开始勾选。"""
+
+
+class OrderChanged(ValueError):
+    """Only raised by the comparison before any barcode is selected."""
+
+
+def check_batch(batch, fresh):
+    planned = {item.code: item for item in batch}
+    if not planned or len(planned) != len(batch):
+        raise ValueError("计划为空或条码重复")
+    current = {}
+    for item in fresh:
+        if item.code in planned:
+            if item.code in current:
+                raise ValueError("复查条码重复")
+            current[item.code] = item
+    missing = planned.keys() - current.keys()
+    changed = [code for code, item in current.items() if item != planned[code]]
+    if not missing and not changed:
+        return
+    labels = dict(order="订单号", reason="挂起原因", material="材质", color="颜色",
+                  qty="张数", pushed="推送时间", deadline="发货截止时间", ok="核验状态",
+                  kind="单多", model="型号", exclusion="排除原因",
+                  order_total="总件数", partial="整单齐套状态")
+    details = []
+    if missing:
+        details.append(f"缺少 {len(missing)} 个计划条码：" + "、".join(sorted(missing)[:5]))
+    if changed:
+        details.append(f"{len(changed)} 个条码明细不同")
+        for code in changed[:3]:
+            old, new = planned[code], current[code]
+            diff = []
+            for field in fields(old):
+                key = field.name
+                a, b = getattr(old, key), getattr(new, key)
+                if a != b:
+                    diff.append(f"{labels.get(key, key)} {a} → {b}")
+            details.append(f"条码 {code}：" + "，".join(diff))
+    raise OrderChanged("订单已变化 · " + "；".join(details))
 
 
 class ConnectedERP:
@@ -137,7 +176,7 @@ class ConnectedERP:
         try:
             return self._query(r, api_rows, preview)
         except ValueError as ex:
-            if "缺少序号" not in str(ex) and str(ex) not in ("订单列表发生变化", "查询结果已变化"):
+            if "缺少序号" not in str(ex) and not str(ex).startswith(("订单列表发生变化", "查询结果已变化")):
                 raise
             self.check()
             self.report(f"{ex}，清除补查缓存，重新搜索{r.reason}{r.finished_kind}并核对整单")
@@ -219,9 +258,8 @@ class ConnectedERP:
     def prepare(self, r, b, api_rows):
         self.prepared = None
         fresh = self.query(r, api_rows)
+        check_batch(b, fresh)
         codes = [x.code for x in b]
-        if not b or set(x for x in fresh if x.code in codes) != set(b):
-            raise ValueError("订单已变化")
         self.check()
         self.stage = "核对勾选与排版"
         args = dict(codes=codes, layout=r.layout)

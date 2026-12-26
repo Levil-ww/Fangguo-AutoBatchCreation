@@ -101,6 +101,10 @@ function fangguoPage(cmd) {
   const list=()=>one(all(".order-review-table-wrap .vue-recycle-scroller"),"订单列表未就绪");
   const heads=e=>all(".virtual-table-row-th .virtual-table-row-td",e).map(text);
   const columns=["序号","推送时间","订单号","条码","材质","颜色","型号","商品编码","单多","总件数","审核状态","挂起状态","商品类型","生产数量","实际生产张数","承诺发货时间","最晚发货时间","发货截止时间","发货状态"];
+  function currentBarcode(el){
+    const index=heads(list()).indexOf("条码");
+    return el.isConnected ? text(el.children[index]).replace(/\s/g,"") : "";
+  }
   function visibleRows(){
     const root=list(),h=heads(root);
     for(const k of ["序号","推送时间","订单号","条码","材质","颜色","审核状态","挂起状态"])if(!h.includes(k))fail("缺少列："+k);
@@ -145,14 +149,29 @@ function fangguoPage(cmd) {
     root.scrollTop=0;
     try{
       const collect=async()=>{
-        if(total()!==n)fail("查询结果已变化");
+        if(total()!==n)fail("查询结果已变化：总条数 "+n+" → "+total());
         for(const {d,el} of visibleRows()){
           const k=Number(d.序号);
           if(!Number.isInteger(k)||k<1||k>n)continue;
           if(!d.条码||!d.订单号)continue;
           if(cmd.rule && (!d.审核状态 || !d.挂起状态))continue;
           if(cmd.rule?.materials&&!d.材质 || cmd.rule?.colors&&!d.颜色)continue;
-          if(map.has(k)&&JSON.stringify(map.get(k))!==JSON.stringify(d))fail("订单列表发生变化");
+          const previous=map.get(k);
+          if(previous){
+            const changes=columns.filter(key=>previous[key]!==d[key]);
+            if(changes.length){
+              // 滚动时虚拟行会被复用。只接受重新读取后完全恢复的行。
+              await sleep(250);
+              guard();
+              const rows=visibleRows().filter(row=>Number(row.d.序号)===k);
+              if(total()===n && rows.length===1 && columns.every(key=>previous[key]===rows[0].d[key])){
+                if(visit)await visit(rows[0].d,rows[0].el);
+                continue;
+              }
+              const diff=changes.map(key=>key+"「"+previous[key]+"」→「"+d[key]+"」");
+              fail("订单列表发生变化：序号 "+k+"，条码 "+previous.条码+"，"+diff.join("，"));
+            }
+          }
           if(visit)await visit(d,el);
           map.set(k,d);
         }
@@ -207,7 +226,7 @@ function fangguoPage(cmd) {
         guard();
         await sleep(i===0 ? 300 : 120);
         for(const {d,el} of visibleRows()){
-          if(!expected.has(d.条码))continue;
+          if(!expected.has(d.条码)||currentBarcode(el)!==d.条码)continue;
           const box=el.querySelector("input[type=checkbox]");
           if(!box)fail("无法核对勾选状态");
           if(!box.checked)continue;
@@ -421,6 +440,7 @@ function fangguoPage(cmd) {
     const controls=triggers.map(e=>e.tagName+"."+String(e.className).slice(0,55)).join("、");
     fail("无法选择排版方案："+cmd.layout+"，可见菜单："+(names||"未展开")+"，控件："+controls);
   }
+  const picked=new Set();
   async function verifySelection(pick=false){
     guard();
     const expected=new Set(cmd.codes), checked=new Set();
@@ -431,6 +451,8 @@ function fangguoPage(cmd) {
       if(pick && expected.has(d.条码) && !checked.has(d.条码)){
         if(box.checked)fail("已有勾选，请核实");
         if(box.disabled)fail("条码 "+d.条码+" 的勾选框不可用");
+        if(currentBarcode(el)!==d.条码)fail("订单列表发生变化：序号 "+d.序号+"，条码 "+d.条码+" 所在行已刷新");
+        picked.add(d.条码);
         click(box);
         await sleep(55);
       }
@@ -458,10 +480,21 @@ function fangguoPage(cmd) {
       if(selected()!==0)fail("已有勾选，请核实");
       const before=currentLayout(layoutLabel());
       await chooseLayout();
-      await verifySelection(true);
-      const after=currentLayout(layoutLabel());
-      if(after!==cmd.layout)fail("勾选后排版方案不一致，目标："+cmd.layout+"，当前："+after);
-      return {ready:true,before,after};
+      try{
+        await verifySelection(true);
+        const after=currentLayout(layoutLabel());
+        if(after!==cmd.layout)fail("勾选后排版方案不一致，目标："+cmd.layout+"，当前："+after);
+        return {ready:true,before,after};
+      }catch(error){
+        if(!picked.size)throw error;
+        try{
+          guard();
+          await uncheck(picked);
+        }catch(cleanup){
+          fail(error.message+"；撤销失败："+cleanup.message+"，请人工核对勾选");
+        }
+        fail(error.message+"；已撤销本轮勾选");
+      }
     }
     if(cmd.op==="release"){
       if(selected()===0)return {released:true};
