@@ -162,6 +162,8 @@ class Window(QWidget):
         self.key.setEchoMode(QLineEdit.Password)
         self.key.setPlaceholderText("填写工厂 API Key，普通模拟可留空")
         self.build_settings(home)
+        self.manual_quantity = QCheckBox("手动选量（忽略最低张数）")
+        self.manual_quantity.setToolTip("默认按正式规则模拟。勾选后仅在非早班手动模拟时自选数量。")
         self.extra_preview = False
         self.execute_button = button("", self.begin, True)
         self.trigger.currentIndexChanged.connect(self.update_execute_button)
@@ -170,6 +172,7 @@ class Window(QWidget):
         row(
             home,
             self.execute_button,
+            self.manual_quantity,
             button("暂停 / 继续", self.pause),
             button("停止调度与任务", self.stop),
             None,
@@ -817,6 +820,9 @@ class Window(QWidget):
         self.worker.reply.set()
 
     def update_execute_button(self):
+        self.manual_quantity.setVisible(self.mode.currentIndex() == 0 and
+                                        (self.trigger.currentIndex() == 0 or bool(self.schedule)))
+        self.manual_quantity.setEnabled(not self.busy)
         paused = self.worker.pause.is_set()
         preview = self.schedule and self.mode.currentIndex() == 0
         self.execute_button.setEnabled(not self.busy and not paused and bool(not self.schedule or preview))
@@ -942,6 +948,8 @@ class Window(QWidget):
         self.action = action
         rules = node_rules or (resolve({"group": 0}, self.rules, self.morning) if action == "morning" else production_rules(self.rules))
         mode, key, factory = boot or (self.mode.currentIndex(), self.key.text().strip(), None)
+        if not mode and action == "run" and not self.schedule and boot is None and not self.manual_quantity.isChecked():
+            extra_preview = True
         self.extra_preview = extra_preview
         if extra_preview:
             mode = 0
@@ -965,7 +973,7 @@ class Window(QWidget):
             (
                 action,
                 rules, mode, key, self.urgent.value(), factory,
-                mode == 0 and action == "run" and (not self.schedule or extra_preview) and boot is None,
+                self.manual_quantity.isChecked() and mode == 0 and action == "run" and (not self.schedule or extra_preview) and boot is None,
                 minimum, deadline, boot is not None, extra_preview,
             )
         )

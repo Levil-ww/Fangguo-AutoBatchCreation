@@ -15,6 +15,12 @@ class ManualPreview(TestCase):
             try:
                 with patch.object(w.worker.queue, "put") as enqueue, patch("main.datetime") as clock:
                     clock.now.return_value = datetime(2026, 12, 25, 14, 13)
+                    self.assertFalse(w.manual_quantity.isChecked())
+                    w.start("run")
+                    self.assertFalse(enqueue.call_args.args[0][6])
+                    enqueue.reset_mock()
+                    w.done(True)
+                    w.manual_quantity.setChecked(True)
                     for mode in (0, 1, 2):
                         with self.subTest(mode=mode):
                             w.mode.setCurrentIndex(mode)
@@ -45,7 +51,7 @@ class ManualPreview(TestCase):
                     button.click()
                     enqueue.assert_called_once()
                     args = enqueue.call_args.args[0]
-                    self.assertEqual((args[0], args[2], args[5], args[6]), ("run", 0, "123", True))
+                    self.assertEqual((args[0], args[2], args[5], args[6]), ("run", 0, "123", False))
                     self.assertTrue(args[-1])
                     self.assertIsNone(w.active_task)
                     self.assertFalse(button.isEnabled())
