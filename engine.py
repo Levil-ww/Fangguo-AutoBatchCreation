@@ -5,9 +5,17 @@ import sqlite3, json
 
 
 FINISHED_GROUPS = (("防辣椒油", "吸水皮革", "双面格"), ("定制", "有机硅"))
+MIXED_MATERIALS = ("镜面皮革", "镜面皮革卷材", "pu防水")
 
 
-def finished_group(material):
+def full_finished_mix(items):
+    present = {x.material.lower() for x in items if x.reason == "成品"}
+    return all(m in present for m in MIXED_MATERIALS)
+
+
+def finished_group(material, separate=False):
+    if material.lower() in MIXED_MATERIALS:
+        return MIXED_MATERIALS if separate else FINISHED_GROUPS[0]
     return next((group for group in FINISHED_GROUPS if material in group), (material,))
 
 
@@ -51,9 +59,14 @@ class Rule:
     def for_items(self, items):
         if self.grouped_finished and items:
             present = {x.material for x in items}
-            labels = ["、".join(m or "未标注材质" for m in group if m in present)
-                      for group in sorted({finished_group(m) for m in present},
-                                          key=group_priority)]
+            separate = full_finished_mix(items)
+            names = defaultdict(list)
+            for m in sorted(present):
+                group = finished_group(m, separate)
+                order = group + MIXED_MATERIALS if group == FINISHED_GROUPS[0] else group
+                names[group].append((order.index(m.lower() if m.lower() in MIXED_MATERIALS else m), m))
+            labels = ["、".join(m or "未标注材质" for _,m in sorted(names[group]))
+                      for group in sorted(names, key=group_priority)]
             return replace(self, batch_materials=" / ".join(labels))
         if self.reason == "成品" or not items:
             return self
@@ -135,7 +148,6 @@ def held_model(x, now):
 
 MIXED_KIND = "单件和多件"
 PRODUCTION_KINDS = ("单件", "多件")
-MIXED_MATERIALS = ("镜面皮革", "镜面皮革卷材", "pu防水")
 OIL = "防辣椒油"
 OIL_ALONE = 51
 
@@ -378,8 +390,8 @@ def group_priority(group):
     return (FINISHED_GROUPS.index(group) if group in FINISHED_GROUPS else len(FINISHED_GROUPS), group)
 
 
-def batch_key(index, rule, item):
-    return (index, finished_group(item.material)) if rule.grouped_finished else index
+def batch_key(index, rule, item, separate=False):
+    return (index, finished_group(item.material, separate)) if rule.grouped_finished else index
 
 
 def oil_rule(r):
@@ -417,7 +429,7 @@ def split_oil(pools, rules):
         pools[index].extend(groups)
 
 
-def plan(items, rules, now, urgent=60, blocked=(), period=None, limits=None, merged=()):
+def plan(items, rules, now, urgent=60, blocked=(), period=None, limits=None, merged=(), separate=None):
     groups = defaultdict(list)
     seen = {}
     for x in items:
@@ -429,6 +441,8 @@ def plan(items, rules, now, urgent=60, blocked=(), period=None, limits=None, mer
             continue
         seen[x.code] = x
         groups[(x.order, x.reason == "成品")].append(x)
+    if separate is None:
+        separate = full_finished_mix(seen.values())
     pools = defaultdict(list)
     skipped = []
     for (key, _), g in groups.items():
@@ -459,7 +473,7 @@ def plan(items, rules, now, urgent=60, blocked=(), period=None, limits=None, mer
             parts[n].append(x)
         else:
             for n, part in parts.items():
-                keys = {batch_key(n, rules[n], x) for x in part}
+                keys = {batch_key(n, rules[n], x, separate) for x in part}
                 if len(keys) != 1:
                     skipped.append(key)
                     continue

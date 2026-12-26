@@ -10,15 +10,16 @@ class MorningEnded(Exception):
 
 
 def finished_display(rule, found, planned=None, blocked=(), now=None, merged=(), manual=False, row_map=None):
+    separate = full_finished_mix(found)
     groups = {group: [] for group in FINISHED_GROUPS}
     orders = defaultdict(set)
     for item in found:
-        group = finished_group(item.material)
+        group = finished_group(item.material, separate)
         groups.setdefault(group, []).append(item)
         orders[item.order].add(group)
     batches = defaultdict(list)
     for batch in planned or ():
-        batches[finished_group(batch[0].material)].append(batch)
+        batches[finished_group(batch[0].material, separate)].append(batch)
 
     entries = []
     for group, items in groups.items():
@@ -481,17 +482,19 @@ class Worker(QThread):
                 if not matched:
                     self.result.emit(i, (0,0), "无匹配订单", "示例数据")
         self.check()
+        # 全轮只判断一次，避免已模拟条码、手选上限或分批改变成品分组。
+        separate = full_finished_mix(items)
         if action in ("node", "run") and not mode:
             # 已模拟的同单条码仍用于件数核对，但不阻塞 10:30 后的剩余条码。
             items = [x for x in items if x.code not in self.simulated]
         limits = None
         if mode == 0 and choose and action == "run":
             rules = [replace(r, minimum=1) for r in rules]
-            available, _, _ = plan(items, rules, now, urgent, blocked, period, merged=merged)
+            available, _, _ = plan(items, rules, now, urgent, blocked, period, merged=merged, separate=separate)
             counts = defaultdict(int)
             labels = defaultdict(list)
             for index, batch in available:
-                key_id = batch_key(index, rules[index], batch[0])
+                key_id = batch_key(index, rules[index], batch[0], separate)
                 counts[key_id] += count(batch)
                 labels[key_id].extend(batch)
             entries = []
@@ -509,7 +512,7 @@ class Worker(QThread):
                     raise InterruptedError("取消数量选择")
                 limits = self.limits
         batches, waiting, skipped = plan(
-            items, rules, now, urgent, blocked, period, limits, merged
+            items, rules, now, urgent, blocked, period, limits, merged, separate=separate
         )
         remaining = batches
         if action in ("run", "node", "demo"):
@@ -520,7 +523,7 @@ class Worker(QThread):
                     continue
                 groups = defaultdict(set)
                 for x in results.get(i, []):
-                    groups[x.order].add(finished_group(x.material))
+                    groups[x.order].add(finished_group(x.material, separate))
                 for order, group_set in groups.items():
                     if len(group_set) > 1:
                         log(f"成品订单 {order} 跨材质组，暂缓以免拆单")

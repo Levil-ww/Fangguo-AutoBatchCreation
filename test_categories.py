@@ -16,6 +16,55 @@ def sample():
 
 
 class Categories(TestCase):
+    def test_finished_mixed_material_combinations(self):
+        from itertools import combinations
+        from worker import finished_display
+        now = datetime.now()
+        rules = followup_rules([Rule(reason="成品", minimum=1)])
+        for n in (1,2,3):
+            for mix in combinations(("镜面皮革","镜面皮革卷材","PU防水"),n):
+                with self.subTest(mix=mix):
+                    items = [Item(str(i),str(i),"成品",m,"标准",1,now)
+                             for i,m in enumerate(("双面格","有机硅",*mix))]
+                    batches, waiting, skipped = plan(items,rules,now)
+                    self.assertFalse(waiting or skipped)
+                    expected = [{"双面格",*mix},{"有机硅"}] if n<3 else [{"双面格"},{"有机硅"},set(mix)]
+                    self.assertEqual([{x.material for x in b} for _,b in batches],expected)
+                    rows = finished_display(rules[0],items,[b for _,b in batches],now=now)
+                    self.assertEqual([row[1][1] for row in rows],[len(g) for g in expected])
+                    for row,group in zip(rows,expected):
+                        self.assertTrue(all(m in row[0] for m in group))
+
+    def test_finished_partial_mix_same_order_and_production(self):
+        now = datetime.now()
+        rules = followup_rules([Rule(reason="成品", minimum=1)])
+        items = [Item("A",str(i),"成品",m,"标准",1,now)
+                 for i,m in enumerate(("双面格","pu防水","镜面皮革"))]
+        items.append(Item("B","9","单件","镜面皮革卷材","标准",1,now))
+        batches, _, skipped = plan(items,rules,now)
+        self.assertEqual(batches,[(0,items[:3])])
+        self.assertEqual(skipped,["B"])
+
+    def test_finished_mix_manual_limits(self):
+        worker = Worker(None)
+        worker.store = Store(":memory:")
+        self.addCleanup(worker.store.db.close)
+        worker.erp = Mock()
+        worker.erp.query.return_value = [Item(str(i),str(i),"成品",m,"标准",1,datetime.now())
+                                         for i,m in enumerate(("双面格","镜面皮革","镜面皮革卷材","pu防水"))]
+        choices = []
+        def select(entries):
+            choices.extend(entries)
+            worker.limits = {key: (0 if total == 1 else 2) for key,_,total in entries}
+            worker.reply.set()
+        worker.quantities.connect(select)
+        worker.execute("run",followup_rules([Rule(reason="成品",minimum=1)]),0,"",60,choose=True)
+        self.assertEqual([total for _,_,total in choices],[1,3])
+        worker.erp.prepare.assert_called_once()
+        batch = worker.erp.prepare.call_args.args[1]
+        self.assertEqual(len(batch),2)
+        self.assertNotIn("双面格",[x.material for x in batch])
+
     def test_groups(self):
         items = sample()
         rules = followup_rules([Rule(reason="成品", minimum=1)])
