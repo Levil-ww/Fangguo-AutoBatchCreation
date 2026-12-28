@@ -558,7 +558,14 @@ class Store:
             """create table if not exists settings(k text primary key,v text);
         create table if not exists history(id integer primary key,ts text, status text, batch text, details text);
         create index if not exists history_ts on history(ts);
-        create table if not exists reserved(code text primary key,job integer);"""
+        create table if not exists reserved(code text primary key,job integer);
+        create table if not exists daily_seen(
+            day text, factory text, simulated integer, code text, order_no text,
+            material text, reason text, seen_at text, note text,
+            primary key(day,factory,simulated,code));
+        create table if not exists erp_audited(
+            day text, factory text, code text, order_no text, batch text, checked text,
+            material text, reason text, primary key(day,factory,code));"""
         )
 
     def get(self, k, default):
@@ -617,14 +624,118 @@ class Store:
                 )
         return job
 
-    def finish(self, job, no):
+    def finish(self, job, no, source=""):
         with self.db:
-            self.db.execute(
+            changed = self.db.execute(
                 "update history set status=?,batch=? where id=? and status in (?,?,?)",
                 ("已核实" if no else "已确认未创建", no, job, *self.OPEN_STATUS),
             )
-            if not no:
+            if no and source and changed.rowcount:
+                raw, = self.db.execute("select details from history where id=?", (job,)).fetchone()
+                updated = dict(json.loads(raw), verified_by=source)
+                self.db.execute("update history set details=? where id=?",
+                                (json.dumps(updated, ensure_ascii=False), job))
+            if not no and changed.rowcount:
                 self.db.execute("delete from reserved where job=?", (job,))
+
+    def remember_query(self, now, factory, simulated, items, merged=(), held=()):
+        def note(x):
+            if x.order in held:
+                return "本轮跳过或关联暂缓"
+            if not x.ok and not (x.partial and x.order in merged):
+                return x.exclusion or "状态或整单核对未通过"
+            if held_model(x, now):
+                return "型号暂缓"
+            return ""
+        with self.db:
+            self.db.executemany(
+                "insert or replace into daily_seen values(?,?,?,?,?,?,?,?,?)",
+                ((str(now.date()), factory or "", int(simulated), x.code, x.order,
+                  x.material, x.reason, now.strftime("%H:%M:%S"), note(x))
+                 for x in items if x.code)
+            )
+
+    def sync_audited(self, now, factory, rows):
+        """仅给本机同厂同订单同条码补充接口证据，不解锁待核实批次。"""
+        if not factory:
+            raise ValueError("缺少工厂编号")
+        day = str(now.date())
+        seen = {}
+        for code, order, material, reason in self.db.execute(
+                "select code,order_no,material,reason from daily_seen where day=? and factory=?",
+                (day, factory)):
+            seen[code, order] = material, reason
+        for _, _, status, _, raw, _ in self.history(day, limit=-1):
+            record = json.loads(raw)
+            if record.get("factory") != factory or status == "演示":
+                continue
+            for x in record["items"]:
+                seen[x["code"], x["order"]] = x.get("material", ""), x.get("reason", "")
+        matches = []
+        for code, (trade, _, info, _) in rows.items():
+            order = str(trade.get("tid") or "")
+            no = str(info.get("batchNo") or "").strip()
+            if no and (code, order) in seen:
+                matches.append((day, factory, code, order, no, now.strftime("%H:%M:%S"), *seen[code, order]))
+        with self.db:
+            self.db.execute("delete from erp_audited where day=? and factory=?", (day, factory))
+            self.db.executemany("insert into erp_audited values(?,?,?,?,?,?,?,?)", matches)
+        return len(matches)
+
+    def batch_overview(self, day):
+        snapshot = self.get("latest_batch_list", {})
+        if snapshot.get("day") != day:
+            return None, []
+        factory = snapshot["factory"]
+        local = set()
+        for _, _, status, no, raw, _ in self.history(day, limit=-1):
+            if status != "已核实":
+                continue
+            record = json.loads(raw)
+            if record.get("factory") == factory and record.get("verified_by") == "程序建批":
+                local.add(no)
+        rows = [(x["time"], "本机自动建批" if x["no"] in local else "其他来源",
+                 x["no"], x["qty"], factory) for x in snapshot["rows"]]
+        return snapshot, sorted(rows, reverse=True)
+
+    def overview(self, day, simulated):
+        """按本机记录日、工厂和条码归并。历史核实结果优先于重复查询。"""
+        data, sources = {}, {}
+        for factory, code, order, material, reason, time, note in self.db.execute(
+                "select factory,code,order_no,material,reason,seen_at,note from daily_seen "
+                "where day=? and simulated=?", (day, int(simulated))):
+            data[factory, code] = (time, "异常或暂缓" if note else "未入批",
+                                   order, code, material, reason, factory, note or "尚无本日完成记录")
+        # 不受建批记录页 500 行显示上限影响；不计演示与已确认未创建。
+        for _, ts, status, no, raw, _ in self.history(day, limit=-1):
+            if status not in (("模拟",) if simulated else ("已核实", "待核实")):
+                continue
+            record = json.loads(raw)
+            factory = record.get("factory") or ""
+            for x in record["items"]:
+                key = factory, x["code"]
+                if key in data and (data[key][1] == "待核实" or (status != "待核实" and data[key][1] in ("已模拟", "已核实"))):
+                    continue
+                sources[key] = record.get("verified_by", "")
+                data[key] = (ts[11:19], "已模拟" if simulated else status,
+                             x["order"], x["code"], x.get("material", ""), x.get("reason", ""),
+                             factory, no or ("请到建批记录核实" if status == "待核实" else "模拟未提交"))
+        if not simulated:
+            for factory, code, order, no, checked, material, reason in self.db.execute(
+                    "select factory,code,order_no,batch,checked,material,reason from erp_audited where day=?", (day,)):
+                key = factory, code
+                previous = data.get(key)
+                if previous and previous[1] == "待核实":
+                    continue
+                if previous and (previous[2] != order or (previous[1] == "已核实" and previous[7] != no)):
+                    data[key] = (*previous[:1], "异常或暂缓", *previous[2:7], "ERP 与本机记录不一致，请人工核对")
+                elif not previous or previous[1] != "已核实":
+                    data[key] = (checked, "ERP 已建批", order, code, material, reason, factory, no)
+        for key, source in sources.items():
+            entry = data[key]
+            if source and entry[1] == "已核实":
+                data[key] = (*entry[:7], f"{entry[7]} · {source}")
+        return sorted(data.values(), reverse=True)
 
     def history_days(self):
         return self.db.execute(

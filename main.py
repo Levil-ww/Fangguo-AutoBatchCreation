@@ -758,7 +758,7 @@ class Window(QWidget):
             self, "解除锁定", "确定已在 ERP 逐条核实本批未创建？解锁后可能重新提交。"
         ):
             return
-        self.store.finish(self.records[i][0], no.strip())
+        self.store.finish(self.records[i][0], no.strip(), "人工核实")
         self.history()
 
     def sync_batches(self):
@@ -789,7 +789,7 @@ class Window(QWidget):
 
     def synced(self, ready, note):
         for job, no in ready:
-            self.store.finish(job, no)
+            self.store.finish(job, no, "接口回填")
         if ready:
             self.log(f"同步批次号 · 已回填 {len(ready)} 条")
         elif not note:
