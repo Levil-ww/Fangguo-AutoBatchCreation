@@ -180,5 +180,3 @@ class BatchPages(TestCase):
             page.evaluate("document.querySelector('.btn-next').disabled=true")
             self.assertIn("翻页", page.evaluate(read, "10732"))
             browser.close()
-
-
