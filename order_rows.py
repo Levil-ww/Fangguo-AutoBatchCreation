@@ -41,6 +41,8 @@ def parse(rows, reason, api_rows=None, partners=None, batched=None):
             if field in d and d[field] != expected:
                 issues.append(f"{field}为「{d[field] or '空'}」，预期「{expected}」")
         for field, value in d.items():
+            if field == "店铺名称":
+                continue
             match = re.search(BAD, value)
             if match:
                 issues.append(f"{field}含「{match.group()}」")
@@ -92,6 +94,8 @@ def parse(rows, reason, api_rows=None, partners=None, batched=None):
                 "，".join(issues),
                 int(d["总件数"]) if d.get("总件数") else None,
                 partial,
+                product_code=d.get("商品编码", "").strip(),
+                shop_name=d.get("店铺名称", "").strip(),
             )
         )
     if api_rows is not None:

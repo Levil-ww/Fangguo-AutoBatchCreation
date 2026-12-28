@@ -146,6 +146,8 @@ function fangguoPage(cmd) {
     return all(".virtual-table-row-tr",root).filter(r=>r.getBoundingClientRect().bottom>0).map(el=>{
       const d={};
       h.forEach((k,i)=>{if(columns.includes(k))d[k]=text(el.children[i]).replace(/\s/g,"")});
+      const shopIndex=h.findIndex(k=>["店铺名称","店铺名","店铺"].includes(k));
+      if(shopIndex>=0)d.店铺名称=text(el.children[shopIndex]).trim();
       if(["多件成品","成品多件"].includes(d.挂起状态) && ["多","多件"].includes(d.单多)){
         if(d.商品类型==="成品")d.挂起状态="成品";
         if(d.商品类型==="半成品" && d.单多==="多件")d.挂起状态="多件";

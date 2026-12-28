@@ -103,6 +103,8 @@ class Item:
     exclusion: str = ""
     order_total: int | None = None
     partial: bool = False  # 只差本筛选可见条码，状态与接口核验已通过
+    product_code: str = ""
+    shop_name: str = ""
 
 
 def cross_rule_orders(results):
@@ -563,6 +565,9 @@ class Store:
             day text, factory text, simulated integer, code text, order_no text,
             material text, reason text, seen_at text, note text,
             primary key(day,factory,simulated,code));
+        create table if not exists daily_products(
+            day text, factory text, code text, order_no text, product_code text, shop_name text,
+            primary key(day,factory,code,order_no));
         create table if not exists erp_audited(
             day text, factory text, code text, order_no text, batch text, checked text,
             material text, reason text, primary key(day,factory,code));"""
@@ -639,6 +644,7 @@ class Store:
                 self.db.execute("delete from reserved where job=?", (job,))
 
     def remember_query(self, now, factory, simulated, items, merged=(), held=()):
+        items = list(items)
         def note(x):
             if x.order in held:
                 return "本轮跳过或关联暂缓"
@@ -648,6 +654,13 @@ class Store:
                 return "型号暂缓"
             return ""
         with self.db:
+            self.db.executemany(
+                """insert into daily_products values(?,?,?,?,?,?)
+                   on conflict(day,factory,code,order_no) do update set
+                   product_code=coalesce(nullif(excluded.product_code,''),product_code),
+                   shop_name=coalesce(nullif(excluded.shop_name,''),shop_name)""",
+                ((str(now.date()), factory or "", x.code, x.order, x.product_code, x.shop_name)
+                 for x in items if x.code and (x.product_code or x.shop_name)))
             self.db.executemany(
                 "insert or replace into daily_seen values(?,?,?,?,?,?,?,?,?)",
                 ((str(now.date()), factory or "", int(simulated), x.code, x.order,
@@ -701,6 +714,8 @@ class Store:
     def overview(self, day, simulated):
         """按本机记录日、工厂和条码归并。历史核实结果优先于重复查询。"""
         data, sources = {}, {}
+        products = {(f, c, o): (p, s) for f, c, o, p, s in self.db.execute(
+            "select factory,code,order_no,product_code,shop_name from daily_products where day=?", (day,))}
         for factory, code, order, material, reason, time, note in self.db.execute(
                 "select factory,code,order_no,material,reason,seen_at,note from daily_seen "
                 "where day=? and simulated=?", (day, int(simulated))):
@@ -717,6 +732,9 @@ class Store:
                 if key in data and (data[key][1] == "待核实" or (status != "待核实" and data[key][1] in ("已模拟", "已核实"))):
                     continue
                 sources[key] = record.get("verified_by", "")
+                identity = factory, x["code"], x["order"]
+                product, shop = products.get(identity, ("", ""))
+                products[identity] = (x.get("product_code") or product, x.get("shop_name") or shop)
                 data[key] = (ts[11:19], "已模拟" if simulated else status,
                              x["order"], x["code"], x.get("material", ""), x.get("reason", ""),
                              factory, no or ("请到建批记录核实" if status == "待核实" else "模拟未提交"))
@@ -735,7 +753,8 @@ class Store:
             entry = data[key]
             if source and entry[1] == "已核实":
                 data[key] = (*entry[:7], f"{entry[7]} · {source}")
-        return sorted(data.values(), reverse=True)
+        return [(*r, *products.get((r[6], r[3], r[2]), ("", "")))
+                for r in sorted(data.values(), reverse=True)]
 
     def history_days(self):
         return self.db.execute(
