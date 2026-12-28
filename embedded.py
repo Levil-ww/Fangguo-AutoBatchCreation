@@ -23,6 +23,7 @@ class Browser(QWebEngineView):
         )
         self.loaded = False
         self.closed = False
+        self.can_commit = lambda: False
         self.seq = 0
         self.loadStarted.connect(self.loading)
         self.loadFinished.connect(self.finished)
@@ -53,7 +54,8 @@ class Browser(QWebEngineView):
 
         def error(msg):
             restore()
-            answer.put({"error": msg})
+            # 这里只处理最终点击授权前的失败。授权后的回调单独处理。
+            answer.put({"error": msg, "notClicked": True} if cmd["op"] == "submit" else {"error": msg})
 
         if self.closed:
             return error("窗口已关闭")
@@ -105,6 +107,8 @@ class Browser(QWebEngineView):
             return
         key = "fg" + uuid.uuid4().hex
         self.refresh_frame()
+        if cmd["op"] == "submit":
+            cmd = dict(cmd, commitKey=key + "Commit")
 
         def poll():
             if self.closed or seq != self.seq:
@@ -120,12 +124,32 @@ class Browser(QWebEngineView):
             if not value:
                 QTimer.singleShot(100, poll)
                 return
-            restore()
             self.page().runJavaScript(f"delete globalThis.{key}", 1)
             try:
-                answer.put(json.loads(value))
-            except ValueError:
-                error("网页结果无效")
+                result = json.loads(value)
+            except (TypeError, ValueError):
+                return error("网页结果无效")
+            if not isinstance(result, dict):
+                return error("网页结果无效")
+            if cmd["op"] == "submit" and result.get("awaitingCommit"):
+                token = cmd["commitKey"]
+                if not self.can_commit():
+                    self.page().runJavaScript(f"delete globalThis.{token}", 1)
+                    restore()
+                    answer.put({"notClicked": True, "reason": "已停止或暂停"})
+                    return
+                # 此后点击可能已经发生。回调丢失或结果不明必须保持锁定。
+                def committed(reply):
+                    restore()
+                    answer.put(reply if isinstance(reply, dict) else {"error": "未收到提交结果"})
+                self.page().runJavaScript(
+                    f"globalThis.{token} ? globalThis.{token}() : "
+                    "({notClicked:true,reason:'提交授权已失效'})", 1, committed)
+                return
+            if cmd["op"] == "submit" and "error" in result:
+                result["notClicked"] = True
+            restore()
+            answer.put(result)
 
         self.page().runJavaScript(
             "Promise.resolve(("

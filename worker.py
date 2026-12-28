@@ -1,7 +1,7 @@
 import threading, queue, traceback
 from PySide6.QtCore import QThread, Signal
 from engine import *
-from connected import ConnectedERP, ConnectionLost, IncompleteList, OrderChanged, FilterError
+from connected import ConnectedERP, NotSubmitted, ConnectionLost, IncompleteList, OrderChanged, FilterError
 import api
 
 
@@ -176,7 +176,7 @@ class Worker(QThread):
     def __init__(self, root):
         super().__init__()
         self.factory_id = ""
-        self.simulated = set()
+        self._simulated = {}
         self.deadline = None
         self.scheduled = False
         self.batch_rows = {}
@@ -188,6 +188,14 @@ class Worker(QThread):
         self.pause = threading.Event()
         self.reply = threading.Event()
         self.closing = threading.Event()
+
+    @property
+    def simulated(self):
+        return self._simulated.setdefault(self.factory_id, set())
+
+    @simulated.setter
+    def simulated(self, value):
+        self._simulated[self.factory_id] = value
 
     def check(self):
         while self.pause.is_set() and not self.stop.wait(0.15):
@@ -339,15 +347,16 @@ class Worker(QThread):
         self.sync_ready.emit(ready, "；".join(notes))
 
     def execute(self, action, rules, mode, key, urgent, factory=None, choose=False,
-                morning_minimum=0, deadline="", scheduled=False, extra_preview=False):
+                morning_minimum=0, deadline="", scheduled=False, extra_preview=False, expected_scope=None):
+        self.expected_scope = expected_scope
         self.preview_cancelled = False
         if extra_preview:
             # 临时模拟可重复查看同一批条码，不消耗调度的去重记录。
-            previous, self.simulated = self.simulated, set()
+            previous, self._simulated = self._simulated, {}
             try:
                 return self._execute(action, rules, 0, key, urgent, factory, choose, 0, "", False)
             finally:
-                self.simulated = previous
+                self._simulated = previous
         return self._execute(action, rules, mode, key, urgent, factory, choose, morning_minimum, deadline, scheduled)
 
     def _execute(self, action, rules, mode, key, urgent, factory, choose, morning_minimum, deadline, scheduled):
@@ -378,11 +387,7 @@ class Worker(QThread):
             return
         if action == "node":
             mode = 0
-        if action == "morning" and not morning_minimum:
-            self.simulated = set()
         blocked = self.store.blocked()
-        if action in ("node", "run") and not mode:
-            blocked.update(self.simulated)
         live = action != "demo"
         if live and mode and self.store.pending():
             raise ValueError("有待核实批次，请先到记录页处理")
@@ -401,12 +406,20 @@ class Worker(QThread):
             if isinstance(self.erp, ConnectedERP):
                 self.erp.login()
                 if factory and self.erp.scope["factory"] != factory:
-                    raise ValueError("启动建批绑定的工厂不一致")
-                self.erp.verified_parts = self.store.verified_parts(self.erp.scope["factory"])
+                    raise ConnectionLost("启动建批绑定的工厂不一致")
+                self.factory_id = self.erp.scope["factory"]
+                if self.expected_scope and (self.factory_id, tuple(self.erp.scope["dates"])) != self.expected_scope:
+                    raise ConnectionLost("工厂或推单日期与启动时不符，已停止，请重新确认")
+                self.erp.verified_parts = self.store.verified_parts(self.factory_id)
                 period = self.erp.period
                 log(
                     f"绑定工厂 {self.erp.scope['factory']} · {period[0]} 至 {period[1]}"
                 )
+            if not mode:
+                if action == "morning" and not morning_minimum:
+                    self.simulated.clear()
+                if action in ("node", "run"):
+                    blocked.update(self.simulated)
             rows = self.lookup(key, now, period) if key else None
             if rows == {} and not mode:
                 log("接口无可用条码，本轮仅做网页模拟，张数未经接口核对。")
@@ -783,11 +796,11 @@ class Worker(QThread):
                     log("复查与原计划一致，继续模拟")
                 log("模拟已勾选条码并设置排版，未提交审核")
             try:
-                self.store.record(r, b, "模拟" if live else "演示")
+                self.store.record(r, b, "模拟" if live else "演示", factory=self.factory_id if live else None)
             finally:
                 if live:
                     self.erp.release(b)
-            if r.node or r.morning:
+            if live and (r.node or r.morning):
                 self.simulated.update(x.code for x in b)
             return
         self.check()
@@ -826,8 +839,17 @@ class Worker(QThread):
                     self.erp.release(b)
                 except Exception as ex:
                     raise RuntimeError(f"撤销失败，请人工核对 ERP 剩余勾选：{ex}") from ex
-        no = self.erp.submit(b, key)
-        self.store.finish(job, no)
+        try:
+            no = self.erp.submit(b, key)
+        except NotSubmitted:
+            self.store.finish(job, "")
+            log("确认未点击审核，本批已解除锁定")
+            try:
+                self.erp.release(b)
+            except Exception as ex:
+                raise RuntimeError(f"未提交，撤销勾选失败，请人工核对：{ex}") from ex
+            raise
+        self.store.finish(job, no, "程序建批")
         self.verified_codes.update(x.code for x in b)
         log("已核实批次 " + no)
 

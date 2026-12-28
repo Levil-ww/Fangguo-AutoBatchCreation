@@ -206,6 +206,7 @@ class Startup(TestCase):
             window = Window(root)
             try:
                 window.worker.factory_id = "123"
+                window.observed_scope = Mock(return_value=("123", ("2026-12-25 00:00:00","2026-12-26 23:59:59")))
                 window.browser = Mock()
                 window.start = Mock()
                 with patch("main.datetime") as clock:

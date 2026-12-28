@@ -109,6 +109,7 @@ class Window(QWidget):
         self.active_task = None
         self.busy = False
         self.schedule = None
+        self.bound_scope = None
         self.worker = Worker(root)
         self.worker.message.connect(self.log)
         self.worker.done.connect(self.done)
@@ -516,6 +517,8 @@ class Window(QWidget):
     def on_tab(self, i):
         if i == self.factory_tab and self.browser is None:
             self.browser = Browser(self.root, self)
+            self.browser.can_commit = lambda: not (self.worker.stop.is_set() or self.worker.pause.is_set()
+                                                    or self.worker.closing.is_set())
             self.factory.addWidget(self.browser, 1)
             self.browser.setUrl(QUrl(URL))
 
@@ -532,7 +535,7 @@ class Window(QWidget):
 
     def request_web(self, packet):
         if self.browser is None:
-            packet[1].put({"error": "请在「方果 ERP」内登录并选择推单日期"})
+            packet[1].put({"error": "请在「方果 ERP」内登录并选择推单日期", "notClicked": True})
         else:
             self.browser.request(packet)
 
@@ -875,6 +878,9 @@ class Window(QWidget):
             field.setEnabled(not locked)
         self.plan_button.setText("查看今日计划" if locked else "编辑定时计划")
 
+    def observed_scope(self):
+        return getattr(getattr(self.worker, "erp", None), "observed_scope", None)
+
     def begin(self):
         if self.busy:
             return
@@ -891,6 +897,9 @@ class Window(QWidget):
         plan = self.plan_view()
         if mode and not plan.boot[1]:
             return QMessageBox.warning(self, "真实提交", "请先填写工厂 API Key")
+        scope = self.observed_scope()
+        if (mode or trigger) and (not scope or scope[0] != plan.boot[2] or "已登录" not in self.webstate.text()):
+            return QMessageBox.warning(self, "启动检查", "请等待登录识别并确认工厂、推单日期。")
         detail = ""
         if trigger == 2:
             plan.authorized_day = datetime.now().date()
@@ -904,10 +913,13 @@ class Window(QWidget):
         prompt = "将按网页日期真实审核建批，请核对工厂和计划。"
         if mode == 2 and trigger == 2:
             prompt = f"确认工厂 {plan.boot[2]} 的订单已同步？仅今日自动审核建批，不再逐批确认。"
-        if mode and not confirm(self, "开启真实操作", prompt + "\n" + self.scope_label.text() + detail):
+        if scope:
+            detail = f"\n工厂 {scope[0]} · 推单日期 {' 至 '.join(scope[1])}" + detail
+        if mode and not confirm(self, "开启真实操作", prompt + detail):
             return
         self.store.put("interval", self.interval.value())
         self.store.put("urgent", self.urgent.value())
+        self.bound_scope = scope
         if not trigger:
             return self.start("run")
         self.worker.pause.clear()
@@ -930,8 +942,12 @@ class Window(QWidget):
             plan.refresh(now)
             if t["id"] in plan.records and not plan.records[t["id"]].endswith("已跳过"):
                 return QMessageBox.warning(self, "今日已处理", plan.records[t["id"]])
+            scope = self.observed_scope()
+            if not scope or scope[0] != factory:
+                return QMessageBox.warning(self, "立即执行", "请等待识别工厂和日期")
             if not confirm(self, "立即执行", f'{t["name"]} · {self.mode.currentText()}，忽略时间和数量条件，占用今日执行次数。\n' + self.scope_label.text()):
                 return
+            self.bound_scope = scope
         rules = resolve(t, self.rules, self.morning)
         if not rules:
             return QMessageBox.warning(self, "规则不可用", "请检查此任务的建批规则。")
@@ -1004,6 +1020,9 @@ class Window(QWidget):
         if self.browser and action in ("run", "morning", "node"):
             self.browser.setEnabled(False)
         self.state.setText("执行中")
+        scope = self.bound_scope if action in ("run", "morning", "node") else None
+        if scope and not factory:
+            factory = scope[0]
         self.worker.stop.clear()
         self.worker.pause.clear()
         self.worker.queue.put(
@@ -1012,6 +1031,7 @@ class Window(QWidget):
                 rules, mode, key, self.urgent.value(), factory,
                 self.manual_quantity.isChecked() and mode == 0 and action == "run" and (not self.schedule or extra_preview) and boot is None,
                 minimum, deadline, boot is not None, extra_preview,
+                *([scope] if scope else []),
             )
         )
 
@@ -1027,6 +1047,7 @@ class Window(QWidget):
         self.update_execute_button()
 
     def stop(self):
+        self.bound_scope = None
         self.daily = None
         self.schedule = None
         self.worker.stop.set()
@@ -1035,6 +1056,8 @@ class Window(QWidget):
         self.state.setText("正在停止" if self.busy else "已停止")
 
     def done(self, success):
+        if not self.schedule:
+            self.bound_scope = None
         if self.browser:
             self.browser.setEnabled(True)
         self.busy = False

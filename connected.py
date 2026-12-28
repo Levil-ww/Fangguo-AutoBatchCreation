@@ -6,6 +6,10 @@ from engine import Rule, MIXED_KIND
 import api
 
 
+class NotSubmitted(InterruptedError):
+    """仅在可以确认没有点击审核时使用。"""
+
+
 class ConnectionLost(RuntimeError):
     pass
 
@@ -100,6 +104,8 @@ class ConnectedERP:
                     raise ConnectionLost(f"内置页面未响应（{op}，等待 {timeout} 秒），请重新进入订单审核")
         else:
             raise ConnectionLost("窗口已关闭")
+        if op == "submit" and answer.get("notClicked") is True:
+            return answer
         if "error" in answer:
             error = answer["error"]
             if op == "status" or any(
@@ -120,6 +126,7 @@ class ConnectedERP:
         start, end = [datetime.strptime(d, "%Y-%m-%d %H:%M:%S") for d in scope["dates"]]
         if start > end:
             raise ConnectionLost("日期范围有误")
+        self.observed_scope = (scope["factory"], tuple(scope["dates"]))
         self.display(f"工厂 {scope['factory']}    ·    推单日期   {start}  至  {end}")
         self.state = "已连接 · 已登录"
         return scope, (start, end)
@@ -306,17 +313,19 @@ class ConnectedERP:
             self.check()
             if self.submit_until and datetime.now() >= self.submit_until:
                 raise InterruptedError("已到提交截止时间")
-        except InterruptedError:
-            self.release(b)
-            raise
+        except InterruptedError as ex:
+            raise NotSubmitted(str(ex)) from ex
         self.stage = "提交并核验批次"
         args = self.prepared
         self.prepared = None
         if not args or args["codes"] != [x.code for x in b]:
-            raise ValueError("计划不一致")
+            raise NotSubmitted("计划不一致")
         if self.submit_until:
             args["submitUntil"] = int(self.submit_until.timestamp() * 1000)
-        if not self.call("submit", allowSubmit=True, **args).get("clicked"):
+        response = self.call("submit", allowSubmit=True, **args)
+        if response.get("notClicked") is True:
+            raise NotSubmitted(response.get("reason") or response.get("error") or "审核未点击")
+        if not response.get("clicked"):
             raise ValueError("提交状态未知")
         error = None
         for attempt in range(5):

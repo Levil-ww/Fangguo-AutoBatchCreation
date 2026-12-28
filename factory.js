@@ -567,12 +567,29 @@ function fangguoPage(cmd) {
         try{
           if(selected()!==0)await uncheck(cmd.codes);
         }catch(cleanup){
-          fail(error.message+"；撤销失败，请人工核对："+cleanup.message);
+          return {notClicked:true,error:error.message+"；撤销失败，请人工核对："+cleanup.message};
         }
-        fail(error.message+"；未点击审核，已撤销勾选");
+        return {notClicked:true,error:error.message+"；未点击审核，已撤销勾选"};
       }
-      click(submit);
-      return {clicked:true};
+      // 复查只生成一次性操作。主窗口收到结果后再次检查停止状态才允许执行。
+      if(!cmd.commitKey)return {notClicked:true,reason:"未获得最终提交授权"};
+      const validUntil=Date.now()+2000;
+      globalThis[cmd.commitKey]=()=>{
+        delete globalThis[cmd.commitKey];
+        try{
+          guard();
+          if(Date.now()>=validUntil || (cmd.submitUntil && Date.now()>=cmd.submitUntil))fail("提交授权过期");
+          const label=layoutLabel();
+          if(selected()!==cmd.codes.length || busy() || !label.querySelector("input")?.checked ||
+             !layoutMatches(label) || !submit.isConnected || submit.disabled ||
+             one(all("button").filter(b=>text(b)==="审核并生成批次"),"审核按钮不唯一")!==submit)
+            fail("页面状态变化，请重新核对");
+        }catch(e){return {notClicked:true,reason:e.message}}
+        submit.click();
+        return {clicked:true};
+      };
+      setTimeout(()=>delete globalThis[cmd.commitKey],2200);
+      return {awaitingCommit:true};
     }
     fail("未知操作");
   }
