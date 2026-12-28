@@ -133,7 +133,8 @@ class Submission(TestCase):
                                 return
                     QTimer.singleShot(40,visit)
                     w.ask("单件 · 双面格 · 生产 2张\n已核对2条\n\nA / 1\nB / 2")
-                    self.assertEqual(seen, [("停止全部任务", w.factory_tab)])
+                    self.assertEqual(seen, [("停止全部任务", next(
+                        i for i in range(w.tabs.count()) if w.tabs.tabText(i) == "方果 ERP"))])
                     self.assertEqual(w.worker.decision, expected)
                     self.assertTrue(w.worker.reply.is_set())
             finally:

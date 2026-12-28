@@ -141,9 +141,15 @@ class Window(QWidget):
         self.tabs = tabs = QTabWidget()
         box.addWidget(tabs)
 
-        def page(name):
-            w = QWidget()
+        self.pages = {}
+
+        def tab(name, w):
             tabs.addTab(w, name)
+            self.pages[name] = w
+            return w
+
+        def page(name):
+            w = tab(name, QWidget())
             l = QVBoxLayout(w)
             l.setContentsMargins(16, 16, 16, 16)
             l.setSpacing(14)
@@ -216,18 +222,16 @@ class Window(QWidget):
         self.action = None
         self.reset_results("待执行")
         self.overview = DayOverview(self.store)
-        tabs.addTab(self.overview, "当天建批总览")
         self.overview.batch_sync.clicked.connect(self.sync_batch_list)
         self.overview.sync_requested.connect(self.sync_audited)
         self.worker.audited_ready.connect(self.audited_done)
         self.factory = page("方果 ERP")
-        self.factory_tab = tabs.count() - 1
         row(
             self.factory,
             "在此登录并选择推单日期，切回运行控制后保留当前页面。",
             None,
             button("返回订单审核", self.return_review),
-            button("运行控制", lambda: tabs.setCurrentIndex(0), True),
+            button("运行控制", lambda: tabs.setCurrentWidget(self.pages["运行控制"]), True),
         )
         self.worker.web_request.connect(self.request_web)
         tabs.currentChanged.connect(self.on_tab)
@@ -285,6 +289,7 @@ class Window(QWidget):
         )
         self.ht.cellDoubleClicked.connect(lambda *_: self.detail())
         hl.addWidget(self.ht)
+        tab("当天建批总览", self.overview)
         logs = page("详细日志")
         row(
             logs,
@@ -521,7 +526,7 @@ class Window(QWidget):
         self.note.setPlainText(f"已复制 {len(lines)-1} 条规则及表头，可直接粘贴到 Excel。")
 
     def on_tab(self, i):
-        if i == self.factory_tab and self.browser is None:
+        if self.tabs.widget(i) is self.pages["方果 ERP"] and self.browser is None:
             self.browser = Browser(self.root, self)
             self.browser.can_commit = lambda: not (self.worker.stop.is_set() or self.worker.pause.is_set()
                                                     or self.worker.closing.is_set())
@@ -529,7 +534,7 @@ class Window(QWidget):
             self.browser.setUrl(QUrl(URL))
 
     def open_factory(self):
-        self.tabs.setCurrentIndex(self.factory_tab)
+        self.tabs.setCurrentWidget(self.pages["方果 ERP"])
 
     def return_review(self):
         if self.busy:
@@ -879,10 +884,10 @@ class Window(QWidget):
         self.worker.reply.set()
 
     def ask(self, desc):
-        previous = self.tabs.currentIndex()
+        previous = self.tabs.currentWidget()
         self.worker.decision = "stop"
         try:
-            self.tabs.setCurrentIndex(self.factory_tab)
+            self.tabs.setCurrentWidget(self.pages["方果 ERP"])
             box = QMessageBox(self)
             box.setWindowTitle("半自动 · 请核对 ERP 已选订单")
             box.setTextFormat(Qt.PlainText)
@@ -910,7 +915,8 @@ class Window(QWidget):
                 self.worker.decision = "skip"
             box.deleteLater()
         finally:
-            self.tabs.setCurrentIndex(previous)
+            if previous is not None:
+                self.tabs.setCurrentWidget(previous)
             self.worker.reply.set()
 
     def update_execute_button(self):
