@@ -831,7 +831,7 @@ class Window(QWidget):
             box.setTextFormat(Qt.PlainText)
             summary, _, details = desc.partition("\n\n")
             box.setText(summary)
-            box.setInformativeText("确认后将真实审核建批。跳过仅影响本轮，停止将结束调度。")
+            box.setInformativeText("确认后真实建批。跳过会暂缓本轮同一订单的后续条码，停止将结束调度。")
             box.setDetailedText("订单号 / 条码 / 张数\n" + details)
             submit = box.addButton("确认建批", QMessageBox.AcceptRole)
             skip = box.addButton("跳过本批", QMessageBox.ActionRole)

@@ -69,6 +69,7 @@ class DailyPlan:
         self.records = self.store.get(self.key, {})
         self.retry = {}
         self.queue.clear()
+        self.same_minute = set()
 
     def save(self, t, status, now):
         self.records[t["id"]] = now.strftime("%H:%M") + " " + status
@@ -117,18 +118,29 @@ class DailyPlan:
         hm = now.strftime("%H:%M")
         while self.queue:
             t = self.queue.pop(0)
-            if t["kind"] == 1 and hm >= t["end"] and t["carry"]:
-                if not any(x["start"] >= t["end"] and x["start"] <= hm for x in self.tasks):
-                    continue
-            if exclusive_end(t) and hm >= t["end"] and not t["carry"]:
-                self.save(t, "已跳过", now)
+            if t["id"] in self.records:
                 continue
+            # 排队期间可能一直在等上一批确认，取出时再检查能否启动。
+            if t["kind"] == 1 and hm >= t["end"] and t["carry"]:
+                target = next((x["start"] for x in self.tasks if x["start"] >= t["end"]), None)
+                if target and hm < target:
+                    continue
+                if target == hm:
+                    return t
+            if hm > t["end"] or (hm == t["end"] and exclusive_end(t)):
+                if t["kind"] != 0 or t["id"] not in self.same_minute:
+                    self.save(t, "已跳过", now)
+                    continue
             return t
 
     def claim(self, t, now, manual=False):
         self.refresh(now)
         if t["id"] in self.records and not (manual and self.records[t["id"]].endswith("已跳过")):
             return False
+        if not manual:
+            # 同一分钟已触发的定点任务依次执行。明确规定窗口的任务不能延长。
+            hm = now.strftime("%H:%M")
+            self.same_minute.update(x["id"] for x in self.queue if x["kind"] == 0 and x["start"] == hm)
         self.save(t, "执行中或中断，请核实", now)
         return True
 

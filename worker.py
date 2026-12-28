@@ -182,6 +182,8 @@ class Worker(QThread):
         self.batch_rows = {}
         self.skipped_batches = 0
         self.verified_codes = set()
+        self.held_orders = set()
+        self.verified_orders = set()
         self.root = root
         self.queue = queue.Queue()
         self.stop = threading.Event()
@@ -371,6 +373,8 @@ class Worker(QThread):
         self.plan_detail = ""
         self.skipped_batches = 0
         self.verified_codes.clear()
+        self.held_orders.clear()
+        self.verified_orders.clear()
         if action == "login":
             self.erp.login()
             if "已登录" not in self.refresh_session():
@@ -479,7 +483,7 @@ class Worker(QThread):
                     log(message)
                     self.summary.emit(message)
                     return
-                if action == "morning":
+                if action == "morning" and not mode:
                     self.simulated.clear()
                 log(f"任务达到 {total} 单，重新核对并分批")
             for i, r in enumerate(rules):
@@ -739,10 +743,37 @@ class Worker(QThread):
         for index, b in batches:
             self.check()
             displayed = id(b) in self.batch_rows
+            active = b
+            if mode and self.held_orders:
+                active = [x for x in b if x.order not in self.held_orders]
+                if len(active) != len(b):
+                    r = rules[index]
+                    note = f"关联订单暂缓 {count(b)-count(active)} 张"
+                    if not active or (count(active) < r.minimum and now.strftime("%H:%M") < r.cutoff):
+                        if active:
+                            note += f"，其余 {count(active)} 张未达最低 {r.minimum} 张"
+                            self.held_orders.update(x.order for x in active)
+                        self.store.remember_query(now, self.factory_id, False, b, held=self.held_orders)
+                        self.message.emit(note)
+                        if displayed:
+                            self.batch_status(b, "关联暂缓", " · " + note)
+                        continue
+                    self.store.remember_query(now, self.factory_id, False,
+                                              (x for x in b if x.order in self.held_orders), held=self.held_orders)
+                    self.message.emit(note + f"，剩余 {count(active)} 张重新核对")
+                    if displayed:
+                        i, n, rows = self.batch_rows[id(b)]
+                        _, counts, status, old = rows[n]
+                        rows[n] = (r.for_items(active).label,
+                                   (len({x.order for x in active}), count(active), *counts[2:]),
+                                   status, old + " · " + note)
+                        self.finished_rows.emit(i, rows.copy())
             try:
-                if self.process_one(index, b, rules, mode, key, now, period, live, preview_rows) is False:
+                if self.process_one(index, active, rules, mode, key, now, period, live, preview_rows) is False:
                     self.skipped_batches += 1
-                    self.message.emit(f"人工跳过本批 {count(b)} 张，已撤销勾选")
+                    self.held_orders.update(x.order for x in active)
+                    self.store.remember_query(now, self.factory_id, False, active, held=self.held_orders)
+                    self.message.emit(f"人工跳过本批 {count(active)} 张，已撤销勾选，本轮同单剩余条码暂缓")
                     if displayed:
                         self.batch_status(b, "人工跳过")
                     continue
@@ -754,7 +785,10 @@ class Worker(QThread):
                     raise
                 # 仅重新查询阶段允许跳过，勾选、提交或核验异常仍中止。
                 self.unread_batches += 1
-                detail = f"{rules[index].label} · {ex}，本批跳过 {count(b)} 张"
+                if mode:
+                    self.held_orders.update(x.order for x in active)
+                    self.store.remember_query(now, self.factory_id, False, active, held=self.held_orders)
+                detail = f"{rules[index].label} · {ex}，本批跳过 {count(active)} 张"
                 self.message.emit(detail)
                 status = "筛选异常 · 已跳过" if isinstance(ex, FilterError) else (
                     "订单变化 · 已跳过" if changed else "列表未读全")
@@ -817,6 +851,9 @@ class Worker(QThread):
             if mode == 1:
                 self.decision = "stop"
                 self.reply.clear()
+                partial = self.verified_orders.intersection(x.order for x in b)
+                if partial:
+                    desc += "\n注意：以下订单已有部分条码建批，跳过不会撤回已建批部分：" + "、".join(sorted(partial)[:5])
                 self.ask.emit(
                     desc + f"\n工厂 {self.factory_id} · 已核对 {len(b)} 个条码及排版"
                     + "\n\n" + "\n".join(f"{x.order}  /  {x.code}  /  {x.qty} 张" for x in b)
@@ -851,6 +888,7 @@ class Worker(QThread):
             raise
         self.store.finish(job, no, "程序建批")
         self.verified_codes.update(x.code for x in b)
+        self.verified_orders.update(x.order for x in b)
         log("已核实批次 " + no)
 
     def check_prepared(self, now, rule):
