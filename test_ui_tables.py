@@ -44,7 +44,7 @@ class TableLayout(TestCase):
                             self.assertLess(t.columnWidth(0), t.viewport().width() / 2)
                             heights.append(t.rowHeight(0))
                 self.assertGreater(heights[0], heights[1])
-                self.assertEqual(w.results.item(0, 3).toolTip(), "未响应")
+                self.assertEqual(w.results.item(0, 4).toolTip(), "未响应")
                 delegate = w.results.itemDelegateForColumn(1)
                 self.assertEqual(delegate.displayText(w.results.item(0, 1).text(), w.locale()), "—")
                 self.assertEqual(delegate.displayText(w.results.item(1, 1).text(), w.locale()), "0")

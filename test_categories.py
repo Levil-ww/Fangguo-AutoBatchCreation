@@ -123,19 +123,20 @@ class Categories(TestCase):
                 worker.execute("run", rules, 0, "", 60)
                 worker.store.db.close()
                 def table_rows():
-                    return [[win.results.item(i,j).text() for j in range(4)]
+                    return [[win.results.item(i,j).text() for j in range(5)]
                             for i in range(win.results.rowCount())]
                 self.assertEqual(table_rows()[:2], [
-                    ["成品 · 防辣椒油、吸水皮革、双面格","98","98","已模拟"],
-                    ["成品 · 定制、有机硅","5","5","已模拟"]])
-                self.assertEqual(table_rows()[2][3],"无匹配订单")
+                    ["成品 · 防辣椒油、吸水皮革、双面格","98","98","98","已模拟"],
+                    ["成品 · 定制、有机硅","5","5","5","已模拟"]])
+                self.assertEqual(table_rows()[2][4],"无匹配订单")
                 items = sample()[:98]
                 win.show_finished_rows(0,finished_display(rules[0],items,[items[:60],items[60:]]))
-                self.assertEqual([row[2] for row in table_rows()],["60","38","0","0"])
+                self.assertEqual([row[3] for row in table_rows()],["60","38","0","0"])
+                self.assertEqual([row[2] for row in table_rows()],["98","同上","0","0"])
                 win.query_result(1,(3,3),"通过","")
-                self.assertEqual(table_rows()[3][2],"3")
+                self.assertEqual(table_rows()[3][3],"3")
                 win.show_finished_rows(0,finished_display(rules[0],items,[items]))
-                self.assertEqual([row[2] for row in table_rows()],["98","0","3"])
+                self.assertEqual([row[3] for row in table_rows()],["98","0","3"])
                 worker.erp.submit.assert_not_called()
             finally:
                 win.close()

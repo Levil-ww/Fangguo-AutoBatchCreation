@@ -25,7 +25,7 @@ class Results(TestCase):
         with patch("worker.datetime") as clock:
             clock.now.return_value = now
             w.execute("run", [Rule(node=True, minimum=1)], 0, "", 60)
-        self.assertEqual(updates[-1][1:3], ((26,26), "已模拟"))
+        self.assertEqual(updates[-1][1:3], ((26,26,34), "已模拟"))
         self.assertIn("查询 34 张，计划 26 张", updates[-1][3])
         self.assertIn("裁剪有图暂缓至 10:30（8 张）", updates[-1][3])
         w.erp.submit.assert_not_called()
@@ -84,12 +84,13 @@ class Results(TestCase):
                         0
                     ].splitlines()
                     self.assertEqual(len(lines), 5)
+                    self.assertEqual(lines[0].split("\t"), ["规则","计划订单数","查询张数","计划张数","执行状态"])
                     self.assertEqual(
-                        lines[1].split("\t")[1:], ["未获取", "未获取", "材质选择超时"]
+                        lines[1].split("\t")[1:], ["未获取", "未获取", "未获取", "材质选择超时"]
                     )
-                    self.assertEqual(lines[3].split("\t")[1:], ["0", "0", "未满最低 30 张"])
+                    self.assertEqual(lines[3].split("\t")[1:], ["0", "2", "0", "未满最低 30 张"])
                 window.set_result(1, (5, 7), "张数待核实", "明细不符")
-                self.assertEqual(window.results.item(1, 2).text(), "7")
+                self.assertEqual(window.results.item(1, 3).text(), "7")
                 window.set_result(3, (0, 0), "无匹配订单", "")
                 self.assertEqual(window.results.item(3, 1).text(), "0")
                 w.store.db.close()

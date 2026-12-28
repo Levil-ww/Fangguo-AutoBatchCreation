@@ -56,7 +56,7 @@ class Nodes(TestCase):
         with patch("worker.datetime") as clock:
             clock.now.return_value = t
             w.execute("node", rules, 0, "", 60)
-        self.assertEqual(statuses[-1][1:3], ((36,36), "已模拟"))
+        self.assertEqual(statuses[-1][1:3], ((36,36,47), "已模拟"))
         self.assertIn("查询 47 张，计划 36 张", statuses[-1][3])
         self.assertIn("裁剪有图暂缓至 10:30（11 张）", statuses[-1][3])
         self.assertEqual(w.simulated, {str(i) for i in range(11,47)})
@@ -188,11 +188,13 @@ class Nodes(TestCase):
                 w.store.db.close()
                 self.assertEqual(win.results.rowCount(), 3)
                 self.assertEqual(
-                    [[win.results.item(i, j).text() for j in range(3)] for i in range(3)],
+                    [[win.results.item(i, j).text() for j in (0,1,3)] for i in range(3)],
                     [["单件 · 双面格", "60", "60"],
                      ["多件 · 防辣椒油", "0", "0"],
                      ["单件和多件 · 防辣椒油", "55", "55"]])
-                self.assertEqual(win.results.item(2,3).text(), "已模拟")
+                self.assertEqual([win.results.item(i,2).text() for i in range(3)],
+                                 ["90","25","已计入原规则"])
+                self.assertEqual(win.results.item(2,4).text(), "已模拟")
                 w.erp.submit.assert_not_called()
             finally:
                 win.close()

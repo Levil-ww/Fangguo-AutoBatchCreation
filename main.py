@@ -187,12 +187,12 @@ class Window(QWidget):
         self.worker.layout_verified.connect(self.show_layout)
         row(home, self.caption, self.layout_status, None, self.stats, button("复制表格", self.copy_results))
         self.results = DataTable(
-            ["规则", "计划订单数", "计划张数", "执行状态"],
-            (40, 17, 17, 26), (230, 116, 104, 174),
+            ["规则", "计划订单数", "查询张数", "计划张数", "执行状态"],
+            (38, 15, 12, 12, 23), (230, 116, 98, 98, 174),
         )
-        for col in (1, 2):
+        for col in (1, 2, 3):
             self.results.setItemDelegateForColumn(col, QuantityDelegate(self.results))
-        self.results.setItemDelegateForColumn(3, StatusDelegate(self.results))
+        self.results.setItemDelegateForColumn(4, StatusDelegate(self.results))
         self.results.setMinimumHeight(206)
         home.addWidget(self.results, 1)
         self.summary = QLabel(
@@ -290,7 +290,7 @@ class Window(QWidget):
         )
         logs.addWidget(self.console)
         self.results.cellClicked.connect(
-            lambda i, j: self.note.setPlainText(self.results.item(i, 3).toolTip())
+            lambda i, j: self.note.setPlainText(self.results.item(i, 4).toolTip())
         )
         self.refresh()
         self.history()
@@ -452,7 +452,7 @@ class Window(QWidget):
         self.results.setRowCount(len(self.names))
         for i in range(len(self.names)):
             self.set_result(i, None, "待查询", "")
-        self.note.setPlainText("“—”表示尚未获取数量，0 表示本轮无计划。点击行查看查询结果和未入批原因。")
+        self.note.setPlainText("查询张数包含暂缓和未入批的明细，同组分批只在首行计数。“—”表示尚未获取。点击行查看查询结果和未入批原因。")
 
     def query_result(self, index, counts, status, detail):
         for row in self.row_ranges[index]:
@@ -483,14 +483,16 @@ class Window(QWidget):
         self.results.item(i, 0).setToolTip(label)
 
     def set_result(self, i, counts, status, detail):
-        values = [
-            self.names[i],
-            *(counts if counts is not None else ("未获取", "未获取")),
-            status,
-        ]
+        orders, planned = counts[:2] if counts else (None, None)
+        queried = counts[2] if counts and len(counts) == 3 else None
+        if status == "无匹配订单":
+            queried = 0
+        values = [self.names[i], orders, queried, planned, status]
         for j, v in enumerate(values):
-            item = cell(v, (detail or status) if j == 3 else None)
-            if j == 3:
+            if v is None:
+                v = "未获取"
+            item = cell(v, (detail or status) if j == 4 else None)
+            if j == 4:
                 item.setForeground(QColor(status_colors(status)[0]))
                 font = item.font()
                 font.setBold(True)
@@ -498,13 +500,14 @@ class Window(QWidget):
             elif v == "未获取":
                 item.setForeground(QColor("#71839a"))
             self.results.setItem(i, j, item)
-        if self.results.item(i, 3).isSelected():
+        if self.results.item(i, 4).isSelected():
             self.note.setPlainText(detail or status)
 
     def copy_results(self):
-        lines = [["规则", "计划订单数", "计划张数", "执行状态"]]
+        columns = range(self.results.columnCount())
+        lines = [[self.results.horizontalHeaderItem(j).text() for j in columns]]
         for i in range(self.results.rowCount()):
-            lines.append([self.results.item(i, j).text() for j in range(4)])
+            lines.append([self.results.item(i, j).text() for j in columns])
         QApplication.clipboard().setText(
             "\n".join("\t".join(" ".join(c.split()) for c in line) for line in lines)
         )
@@ -1047,12 +1050,12 @@ class Window(QWidget):
         elif not success:
             if self.action in ("run", "demo", "morning", "node"):
                 for i in range(self.results.rowCount()):
-                    if self.results.item(i, 3).text() == "已查到 · 待分批":
-                        self.set_result(i, None, "已查到 · 未分批", self.results.item(i, 3).toolTip().split("，")[0] + "，本轮中止，未分批")
-                    elif self.results.item(i, 3).text() in ("待查询", "查询中", "核对中"):
+                    if self.results.item(i, 4).text() == "已查到 · 待分批":
+                        self.set_result(i, (None, None, self.results.item(i, 2).text()), "已查到 · 未分批", self.results.item(i, 4).toolTip().split("，")[0] + "，本轮中止，未分批")
+                    elif self.results.item(i, 4).text() in ("待查询", "查询中", "核对中"):
                         self.set_result(i, None, "未完成", "任务提前中止")
-                    elif self.results.item(i, 3).text() == "已计划":
-                        self.results.item(i, 3).setText("未执行")
+                    elif self.results.item(i, 4).text() == "已计划":
+                        self.results.item(i, 4).setText("未执行")
                 self.summary.setText("本轮已中止，已完成的批次保留原状态。请查看异常行和详细日志。")
             self.stop()
             self.log("本轮已停止，请按上方具体提示处理。")

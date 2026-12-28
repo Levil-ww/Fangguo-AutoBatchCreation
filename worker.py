@@ -88,7 +88,7 @@ def finished_display(rule, found, planned=None, blocked=(), now=None, merged=(),
         label = rule.for_items(items).label if items else "成品 · " + "、".join(group)
         counts = (len({x.order for x in items}), count(items))
         if not items or planned is None:
-            entries.append((label, None if items else counts, "已查到 · 待分批" if items else "无匹配订单", f"已查到 {counts[0]} 单 / {counts[1]} 张，等待汇总" if items else ""))
+            entries.append((label, (None, None, counts[1]) if items else (0, 0, 0), "已查到 · 待分批" if items else "无匹配订单", f"已查到 {counts[0]} 单 / {counts[1]} 张，等待汇总" if items else ""))
             continue
         selected = {x.code for batch in batches[group] for x in batch}
         reasons = []
@@ -108,14 +108,14 @@ def finished_display(rule, found, planned=None, blocked=(), now=None, merged=(),
             reasons.append(f"条码 {x.code} · {reason}")
         detail = f"本组命中 {counts[0]} 单、{counts[1]} 张，计划 {len(selected)} 张。" + "；".join(reasons)
         if not selected:
-            entries.append((label, (0, 0), "本轮未入批", detail))
+            entries.append((label, (0, 0, counts[1]), "本轮未入批", detail))
         for number, batch in enumerate(batches[group], 1):
             name = rule.for_items(batch).label
             if len(batches[group]) > 1:
                 name += f" · 第 {number} 批"
             if row_map is not None:
                 row_map[id(batch)] = len(entries)
-            entries.append((name, (len({x.order for x in batch}), count(batch)),
+            entries.append((name, (len({x.order for x in batch}), count(batch), counts[1] if number == 1 else "同上"),
                             "已计划", detail))
     return entries
 
@@ -543,7 +543,7 @@ class Worker(QThread):
                     self.finished_rows.emit(i, finished_display(r, found))
                     continue
                 if found:
-                    self.result.emit(i, None, "已查到 · 待分批", f"已查到 {count(found)} 张，等待其余规则查完后汇总整单")
+                    self.result.emit(i, (None, None, count(found)), "已查到 · 待分批", f"已查到 {count(found)} 张，等待其余规则查完后汇总整单")
                 else:
                     self.result.emit(i, (0, 0), "无匹配订单", str(self.erp.empty_reason or "筛选后无匹配订单"))
             items = reconcile_phase()
@@ -695,7 +695,7 @@ class Worker(QThread):
                 self.message.emit(note)
             elif rule.morning:
                 if not parts:
-                    self.result.emit(i, (0,0), "本轮未入批", f"查询 {count(found)} 张，未通过整单或状态核对")
+                    self.result.emit(i, (0,0,count(found)), "本轮未入批", f"查询 {count(found)} 张，未通过整单或状态核对")
                     continue
                 note = f"查询 {count(found)} 张，计划 {planned} 张"
             else:
@@ -703,14 +703,15 @@ class Worker(QThread):
                 reason, note = production_detail(found, selected, moved, waiting_codes,
                                                  blocked, merged, now, manual, checks or {}, rule)
                 if not parts:
-                    self.result.emit(i, (0,0), reason, note)
+                    self.result.emit(i, (0,0,count(found)), reason, note)
                     continue
             rows = []
             for n, batch in enumerate(parts, 1):
                 name = rule.for_items(batch).label
                 if len(parts) > 1 or rule.morning:
                     name += f" · 第{n}/{len(parts)}批"
-                counts = (len({x.order for x in batch}), count(batch))
+                queried = "已计入原规则" if oil_rule(rule) and not found else count(found)
+                counts = (len({x.order for x in batch}), count(batch), queried if n == 1 else "同上")
                 rows.append((name, counts, "已计划", f"本批 {count(batch)} 张。{note}"))
                 self.batch_rows[id(batch)] = (i, n-1, rows)
             self.finished_rows.emit(i, rows.copy())
