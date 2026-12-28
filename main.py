@@ -4,6 +4,7 @@ from PySide6.QtWidgets import *
 from PySide6.QtCore import Qt, QTimer, QTime, QLockFile
 from engine import *
 from app_version import VERSION
+from overview import DayOverview
 from worker import Worker
 from ui_tables import DataTable, cell, QuantityDelegate, StatusDelegate, status_colors
 from daily_plan import DailyPlan, defaults, resolve, timing, condition, GROUPS
@@ -214,6 +215,11 @@ class Window(QWidget):
         self.worker.summary.connect(self.summary.setText)
         self.action = None
         self.reset_results("待执行")
+        self.overview = DayOverview(self.store)
+        tabs.addTab(self.overview, "当天建批总览")
+        self.overview.batch_sync.clicked.connect(self.sync_batch_list)
+        self.overview.sync_requested.connect(self.sync_audited)
+        self.worker.audited_ready.connect(self.audited_done)
         self.factory = page("方果 ERP")
         self.factory_tab = tabs.count() - 1
         row(
@@ -764,6 +770,51 @@ class Window(QWidget):
         self.store.finish(self.records[i][0], no.strip(), "人工核实")
         self.history()
 
+    def sync_batch_list(self):
+        if self.busy or self.schedule:
+            return QMessageBox.information(self, "同步批次", "请等待本轮结束并停止调度。")
+        if not confirm(self, "读取批次管理",
+                       "请在方果 ERP → 批次管理 → 按批次展示中选「全部」，日期设为今天全天，"
+                       "清除其他筛选并搜索，停在第一页。同步将自动翻页，替换上次批次快照，无需 API Key。"):
+            return
+        self.start_overview_sync(("batchList",), "读取批次管理中")
+
+    def sync_audited(self):
+        if self.busy or self.schedule:
+            return QMessageBox.information(self, "同步已审单", "请等待本轮结束并停止调度。")
+        scope = self.observed_scope()
+        key = self.key.text().strip()
+        if not key or not scope or "已登录" not in self.webstate.text():
+            return QMessageBox.warning(self, "同步已审单", "请登录工厂并在运行控制填写同一工厂的 API Key。")
+        if not confirm(self, "只读同步今日已审单",
+                       f"请确认 API Key 属于工厂 {scope[0]}。仅匹配本机今天查到的同订单、同条码，"
+                       "更新该厂今日同步结果，不提交审核、不解除锁定。"):
+            return
+        self.start_overview_sync(("audited", scope, key), "同步已审单中")
+
+    def start_overview_sync(self, task, status):
+        self.busy = True
+        self.worker.stop.clear()
+        self.update_execute_button()
+        self.overview.sync.setEnabled(False)
+        self.overview.batch_sync.setEnabled(False)
+        self.state.setText(status)
+        self.worker.queue.put(task)
+
+    def audited_done(self, message):
+        self.busy = False
+        self.update_execute_button()
+        self.state.setText("同步失败" if message.startswith("同步失败") else "同步完成")
+        self.overview.sync.setEnabled(True)
+        self.overview.batch_sync.setEnabled(True)
+        if message.startswith("批次同步完成"):
+            self.overview.mode.setCurrentIndex(2)
+            self.overview.search.clear()
+            self.overview.metrics.button(0).setChecked(True)
+        self.overview.feedback.setText(message)
+        self.overview.reload()
+        self.log(message)
+
     def sync_batches(self):
         if self.busy or self.schedule:
             return self.log("请先停止任务")
@@ -775,8 +826,8 @@ class Window(QWidget):
         picked = [self.records[i]] if i >= 0 else self.records
         jobs = [
             (job, ts, [(x["order"], x["code"]) for x in json.loads(data)["items"]])
-            for job, ts, _, no, data, _ in picked
-            if not no
+            for job, ts, status, no, data, _ in picked
+            if not no and status in self.store.OPEN_STATUS
         ]
         if not jobs:
             return self.log("同步批次号 · 当前视图没有待补录批次号的记录")
@@ -788,9 +839,15 @@ class Window(QWidget):
         ):
             return
         self.log(f"同步批次号 · 只读反查 {len(jobs)} 条记录")
+        self.busy = True
+        self.update_execute_button()
+        self.state.setText("同步批次号中")
         self.worker.queue.put(("sync", jobs, self.key.text().strip()))
 
     def synced(self, ready, note):
+        self.busy = False
+        self.update_execute_button()
+        self.state.setText("同步完成，请查看日志" if note else "同步完成")
         for job, no in ready:
             self.store.finish(job, no, "接口回填")
         if ready:

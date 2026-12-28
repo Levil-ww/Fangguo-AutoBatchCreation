@@ -172,6 +172,7 @@ class Worker(QThread):
     ask = Signal(str)
     quantities = Signal(object)
     sync_ready = Signal(object, str)
+    audited_ready = Signal(str)
 
     def __init__(self, root):
         super().__init__()
@@ -291,6 +292,27 @@ class Worker(QThread):
                     data = {"error": str(ex)[:140]}
                 self.options_ready.emit(token, data)
                 continue
+            if args[0] == "batchList":
+                try:
+                    day = str(datetime.now().date())
+                    data = self.erp.call("batchList", day=day)
+                    now = datetime.now()
+                    if self.stop.is_set() or self.closing.is_set() or str(now.date()) != day:
+                        raise InterruptedError("已停止或跨日，请重新同步")
+                    self.store.put("latest_batch_list", dict(data, day=day, checked=now.strftime("%H:%M:%S")))
+                    message = f"批次同步完成 · 工厂 {data['factory']} · 当前筛选共 {len(data['rows'])} 批"
+                except Exception as ex:
+                    message = "同步失败 · " + str(ex)[:160]
+                self.audited_ready.emit(message)
+                continue
+            if args[0] == "audited":
+                _, scope, api_key = args
+                try:
+                    message = self.sync_audited(scope, api_key)
+                except Exception as ex:
+                    message = "同步失败 · " + str(ex).replace(api_key, "***")[:160]
+                self.audited_ready.emit(message)
+                continue
             if args[0] == "sync":
                 _, jobs, api_key = args
                 try:
@@ -322,8 +344,34 @@ class Worker(QThread):
         self.store.db.close()
         self.erp.close()
 
+    def sync_audited(self, scope, key):
+        now = datetime.now()
+        def check():
+            if self.closing.is_set() or self.stop.is_set() or datetime.now().date() != now.date():
+                raise InterruptedError("同步已中止或跨日，请重新查询")
+        def verify_scope():
+            current, _ = self.erp.inspect()
+            if (current["factory"], tuple(current["dates"])) != scope:
+                raise ConnectionLost("工厂或推单日期变化，取消同步")
+        verify_scope()
+        stats = {}
+        rows = api.fetch(key, now, check, audited=True, stats=stats)
+        batches = [str(info.get("batchNo") or "").strip() for _, _, info, _ in rows.values()]
+        batches = [no for no in batches if no]
+        verify_scope()
+        check()
+        matched = self.store.sync_audited(datetime.now(), scope[0], rows)
+        return (f"{now:%m-%d %H:%M} · 工厂 {scope[0]} · API 返回 {stats.get('orders', 0)} 单、{len(rows)} 个条码，"
+                f"有批次号 {len(batches)} 个条码（{len(set(batches))} 批），"
+                f"匹配本机今日记录 {matched} 个（含已核实）。待核实锁定保持不变。")
+
     def sync_batches(self, jobs, key):
         """按记录日期只读查询已审单，用同批条码反查 batchNo 并回填，不写订单状态。"""
+        def check_sync():
+            # 上轮停止标记只对建批有效。关闭程序时仍应停止分页查询。
+            if self.closing.is_set():
+                raise InterruptedError("窗口已关闭")
+
         days = {}
         for job, ts, codes in jobs:
             days.setdefault(ts[:10], []).append((job, codes))
@@ -331,7 +379,7 @@ class Worker(QThread):
         for day, group in days.items():
             try:
                 rows = api.fetch(
-                    key, datetime.strptime(day, "%Y-%m-%d"), self.check, audited=True
+                    key, datetime.strptime(day, "%Y-%m-%d"), check_sync, audited=True
                 )
             except InterruptedError:
                 raise
@@ -454,7 +502,10 @@ class Worker(QThread):
                 previous = {j:v for j,v in results.items() if j < phase_start}
                 conflicts.update(reconcile_barcodes(phase, sources, requery, log, previous, conflicts))
                 results.update(phase)
-                return [x for found in phase.values() for x in found]
+                current = [x for found in phase.values() for x in found]
+                self.store.remember_query(now, self.factory_id, not mode, current,
+                                          cross_rule_ready(current, phase), self.held_orders)
+                return current
             if morning_minimum:
                 if now >= self.deadline:
                     self.waiting_morning = True

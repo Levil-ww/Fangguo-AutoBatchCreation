@@ -63,7 +63,8 @@ class Browser(QWebEngineView):
         if (
             url.scheme() != "https"
             or url.host() != "fangguo.com"
-            or url.path() != "/factory/usual/orderReview"
+            or (url.path() != "/factory/usual/orderReview" and
+                not (cmd["op"] == "batchList" and url.path().startswith("/factory/")))
         ):
             return error("请在「方果 ERP」内登录并进入订单审核")
         if not self.loaded:

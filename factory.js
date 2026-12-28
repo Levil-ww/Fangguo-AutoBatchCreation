@@ -525,7 +525,65 @@ function fangguoPage(cmd) {
     try{return info()}catch(e){return {error:e.message}}
   }
   return run().catch(e=>({error:e.message}));
+  async function batchList(){
+    const factory=()=>document.body.innerText.slice(0,300).match(/[（(]\s*(\d+)\s*[）)]/)?.[1];
+    const id=factory(),path=location.href;
+    const check=()=>{
+      if(location.origin!=="https://fangguo.com" || !location.pathname.startsWith("/factory/") ||
+         location.href!==path || !id || factory()!==id || Date.now()>cmd.expires ||
+         !document.body.innerText.includes("按批次展示"))fail("请打开方果 ERP → 批次管理 → 按批次展示，展开左侧菜单");
+      const dates=all(".el-date-editor input").map(e=>e.value.trim()).filter(Boolean);
+      if(dates.length!==2 || dates[0]!==cmd.day+" 00:00:00" || dates[1]!==cmd.day+" 23:59:59")
+        fail("请将批次管理日期设为今天全天，清除其他筛选后搜索");
+    };
+    check();
+    const n=total(),result=new Map();
+    if(!all("button").some(b=>text(b)==="搜索")||!document.body.innerText.includes("按日期展示"))
+      fail("请进入批次管理，按批次展示");
+    const active=()=>Number(text(all(".el-pager .is-active,.el-pager .active")[0]));
+    if(n<0||busy()||active()>1)fail("请在批次管理搜索完成后从第一页同步");
+    const clean=e=>text(e).replace(/\s/g,"");
+    const grid=()=>one(all(".vue-recycle-scroller,.el-table,.el-table-v2,table").filter(e=>
+      !e.closest(".el-table") || e.matches(".el-table")).filter(e=>
+      clean(e).includes("合批次时间")&&clean(e).includes("批次号")),"请显示合批次时间和批次号列");
+    for(let page=1;result.size<n;page++){
+      check();
+      const root=grid(),scroll=root.matches(".vue-recycle-scroller")?root:root.querySelector(".vue-recycle-scroller,.el-table-v2__body .el-vl__window");
+      const h=all(".virtual-table-row-th .virtual-table-row-td,thead th,.el-table-v2__header-cell",root).map(clean);
+      const cols=["序号","合批次时间","批次号","打印面单"].map(k=>one(h.flatMap((v,i)=>v===k?[i]:[]),"请显示列："+k));
+      const before=result.size;
+      if(scroll)scroll.scrollTop=0;
+      for(let step=0;step<300;step++){
+        await sleep(140);
+        check();
+        if(total()!==n||busy()||(active()&&active()!==page))fail("批次列表发生变化，请重新搜索");
+        for(const row of all(".virtual-table-row-tr,tbody tr,.el-table-v2__row",root)){
+          const [seq,stamp,no,progress]=cols.map(i=>clean(row.children[i]));
+          if(!seq&&!stamp)continue;
+          const count=progress.match(/^(\d+)\/(\d+)$/);
+          if(!/^\d+$/.test(seq)||!stamp.startsWith(cmd.day)||!no||!count||Number(count[1])>Number(count[2]))
+            fail("批次数据不完整或日期不符，请核对打印面单列和查询日期");
+          const item={no,time:stamp.slice(10),qty:Number(count[2])};
+          if(result.has(no)&&JSON.stringify(result.get(no))!==JSON.stringify(item))fail("批次内容变化，请重查");
+          result.set(no,item);
+        }
+        if(!scroll||scroll.scrollTop+scroll.clientHeight>=scroll.scrollHeight-1)break;
+        scroll.scrollTop+=Math.max(1,Math.floor(scroll.clientHeight*.7));
+      }
+      if(result.size===n)break;
+      const next=one(all(".el-pagination button.btn-next"),"未读全批次，请重查");
+      check();
+      if(before===result.size||next.disabled||active()!==page)fail("未读全批次，请从第一页重查");
+      next.click();
+      await wait(()=>active()===page+1&&!busy()&&all(".virtual-table-row-tr,tbody tr,.el-table-v2__row",grid())
+        .some(r=>clean(r.children[cols[2]])&&!result.has(clean(r.children[cols[2]]))),"批次翻页未完成",12000);
+    }
+    check();
+    if(result.size!==n||total()!==n||busy())fail("批次数量变化，请重查");
+    return {factory:id,rows:[...result.values()]};
+  }
   async function run(){
+    if(cmd.op==="batchList")return batchList();
     guard();
     if(cmd.op==="query"||cmd.op==="options"){
       const result=await query();
