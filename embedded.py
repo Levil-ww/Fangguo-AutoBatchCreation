@@ -3,6 +3,7 @@ from pathlib import Path
 from PySide6.QtCore import QTimer, QUrl, Slot, QRect
 from PySide6.QtWebEngineWidgets import QWebEngineView
 from PySide6.QtWebEngineCore import QWebEngineProfile, QWebEnginePage
+from factory_views import FactoryViews
 
 URL = "https://fangguo.com/factory/usual/orderReview"
 
@@ -23,6 +24,7 @@ class Browser(QWebEngineView):
         )
         self.loaded = False
         self.closed = False
+        self.factory_views = FactoryViews(self)
         self.can_commit = lambda: False
         self.seq = 0
         self.loadStarted.connect(self.loading)
@@ -66,9 +68,14 @@ class Browser(QWebEngineView):
             or (url.path() != "/factory/usual/orderReview" and
                 not (cmd["op"] == "batchList" and url.path().startswith("/factory/")))
         ):
-            return error("请在「方果 ERP」内登录并进入订单审核")
+            if (url.scheme() == "https" and url.host() == "fangguo.com"
+                    and url.path().rstrip("/").lower().endswith("/login")):
+                return error("登录已失效")
+            return error("请返回方果订单审核页")
         if not self.loaded:
             return error("审核页面加载中")
+        if cmd["op"] == "factoryLookup":
+            return self.factory_views.request(cmd, answer)
         seq = self.seq
         if not rendering:
             # Read-only checks return directly. A hidden renderer gets one
@@ -167,5 +174,6 @@ class Browser(QWebEngineView):
         QTimer.singleShot(60, poll)
 
     def dispose(self):
+        self.factory_views.close()
         self.page().deleteLater()
         self.storage.deleteLater()

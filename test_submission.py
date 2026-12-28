@@ -240,6 +240,19 @@ class Submission(TestCase):
             page.evaluate("document.querySelector('button').disabled=true")
             self.assertTrue(page.evaluate("window.testCommit()")["notClicked"])
             self.assertEqual(page.evaluate("window.clicks"),1)
+            page.evaluate("""() => {
+                window.menuClicks=0;
+                document.querySelector("button").outerHTML =
+                  '<button aria-disabled="false"><span><div onclick="window.clicks++">审核并生成批次</div> | '+
+                  '<div onclick="window.menuClicks++"><i></i></div></span></button>';
+            }""")
+            self.assertEqual(page.evaluate("("+js+")",cmd),{"awaitingCommit":True})
+            self.assertEqual(page.evaluate("window.testCommit()"),{"clicked":True})
+            self.assertEqual(page.evaluate("[clicks,menuClicks]"),[2,0])
+            self.assertEqual(page.evaluate("("+js+")",cmd),{"awaitingCommit":True})
+            page.evaluate("document.body.append(document.querySelector('button').cloneNode(true))")
+            self.assertTrue(page.evaluate("window.testCommit()")["notClicked"])
+            self.assertEqual(page.evaluate("[clicks,menuClicks]"),[2,0])
             browser.close()
 
     def test_sync_scope_and_program_source(self):

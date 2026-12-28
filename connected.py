@@ -4,6 +4,11 @@ from datetime import datetime
 from order_rows import parse, gaps, incomplete_orders
 from engine import Rule, MIXED_KIND
 import api
+import factory_lookup
+
+
+class PendingVerification(ValueError):
+    """已发起审核，但无法确认整批结果。"""
 
 
 class NotSubmitted(InterruptedError):
@@ -76,7 +81,7 @@ class ConnectedERP:
         self.stage = "内置方果"
         self.report = lambda _: None
         self.layout_verified = lambda before, after: None
-        self.state = "待登录"
+        self.state = "网页待确认"
         self.scope = None
         self.period = None
         self.factory_changed = lambda _: None
@@ -112,14 +117,22 @@ class ConnectedERP:
                 x in error
                 for x in ("日期已变化", "登录", "原页面", "审核页", "工厂编号")
             ):
-                self.state = "待登录" if "登录" in error else "网页待确认"
+                self.state = "待登录" if error == "登录已失效" else "网页待确认"
                 self.display(error)
                 raise ConnectionLost(error)
             raise ValueError(error)
         return answer
 
     def inspect(self):
-        reply = self.call("status")
+        for attempt in range(3):
+            try:
+                reply = self.call("status")
+                break
+            except ConnectionLost as exc:
+                if attempt == 2 or str(exc) not in ("审核页面加载中", "审核页菜单未就绪"):
+                    raise
+                if self.closing.wait(0.5):
+                    raise ConnectionLost("窗口已关闭") from exc
         scope = {k: reply[k] for k in ("factory", "dates")}
         if hasattr(self, "factory_changed"):
             self.factory_changed(scope["factory"])
@@ -134,7 +147,9 @@ class ConnectedERP:
     def status(self):
         try:
             self.inspect()
-        except ConnectionLost:
+        except ConnectionLost as exc:
+            if str(exc) != "登录已失效":
+                self.state = "网页待确认"
             return self.state
         return self.state
 
@@ -246,6 +261,15 @@ class ConnectedERP:
             data = scoped_rows(reply["rows"], r.reason)
             self.empty_reason = reply.get("note", "")
             self.counts = (len({d["订单号"] for d in data}), len({d["条码"] for d in data}))
+        if isinstance(api_rows, factory_lookup.FactoryRows):
+            current = factory_lookup.lookup(self, (d["订单号"] for d in data))
+            self.ensure_scope()
+            api_rows.clear()
+            api_rows.update(current)
+            missing = {d["条码"].strip() for d in data}.difference(current)
+            if missing:
+                raise ValueError(f"工厂端订单查询缺少 {len(missing)} 个条码，请检查推送日期、部门及订单状态")
+            self.report(f"工厂端订单查询已覆盖 {self.counts[1]} 个网页条码")
         items = parse(data, r.reason, api_rows, partners, batched)
         if r.reason == "成品" and api_rows is None and any(
             not x.ok and "本筛选命中" not in x.exclusion for x in items
@@ -331,6 +355,11 @@ class ConnectedERP:
         for attempt in range(5):
             time.sleep(2)
             try:
+                if not key:
+                    self.ensure_scope()
+                    number = factory_lookup.verify(self, b)
+                    self.ensure_scope()
+                    return number
                 rows = api.fetch(key, datetime.now(), self.check, True)
                 return api.verify(b, rows)
             except InterruptedError:
@@ -338,4 +367,4 @@ class ConnectedERP:
             except Exception as ex:
                 error = ex
                 self.report(f"批次号核验 {attempt + 1}/5 未通过 · {str(ex)[:80]}")
-        raise ValueError(f"整批核验失败，保留待核实锁定：{error}") from error
+        raise PendingVerification(f"整批核验失败，保留待核实锁定：{error}") from error

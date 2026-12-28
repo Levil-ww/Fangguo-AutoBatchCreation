@@ -3,6 +3,8 @@ from PySide6.QtCore import QThread, Signal
 from engine import *
 from connected import ConnectedERP, NotSubmitted, ConnectionLost, IncompleteList, OrderChanged, FilterError
 import api
+import factory_lookup
+from connected import PendingVerification
 
 
 class MorningEnded(Exception):
@@ -430,7 +432,20 @@ class Worker(QThread):
             return
         if action == "test":
             if not key:
-                raise ValueError("请填写工厂 API Key")
+                self.erp.login()
+                self.erp.call("factoryLookup", kind="ready", values=[])
+                for rule in rules:
+                    if not rule.enabled:
+                        continue
+                    self.check()
+                    items = self.erp.query(rule, factory_lookup.FactoryRows())
+                    if items:
+                        self.api_state.emit(f"工厂端已核对 {len(items)} 码")
+                        log(f"只读测试 · {rule.label} · 已核对 {len(items)} 码，状态及件数通过 {sum(x.ok for x in items)} 码，未勾选或提交")
+                        return
+                self.api_state.emit("无待审样本")
+                log("工厂端只读测试未找到待审样本，尚未验证订单查询")
+                return
             self.lookup(
                 key,
                 now,
@@ -443,8 +458,9 @@ class Worker(QThread):
         live = action != "demo"
         if live and mode and self.store.pending():
             raise ValueError("有待核实批次，请先到记录页处理")
-        if live and mode and not key:
-            raise ValueError("当前版本正式提交需工厂 API Key 核对整单及异常状态")
+        use_factory = live and mode and not key
+        if use_factory and not isinstance(self.erp, ConnectedERP):
+            raise ValueError("免 Key 核验需要内置工厂端登录")
         period = None
         failed = 0
         self.unread_batches = 0
@@ -473,6 +489,10 @@ class Worker(QThread):
                 if action in ("node", "run"):
                     blocked.update(self.simulated)
             rows = self.lookup(key, now, period) if key else None
+            if use_factory:
+                log("使用已登录工厂端查询订单和批次，正式提交前逐码核对")
+                self.api_state.emit("工厂网页登录核验")
+                rows = factory_lookup.FactoryRows()
             if rows == {} and not mode:
                 log("接口无可用条码，本轮仅做网页模拟，张数未经接口核对。")
             results = {}
@@ -485,6 +505,8 @@ class Worker(QThread):
                     self.erp.partner_cache = {}
                     self.erp.preview_finished = None
                 current = self.lookup(key, now, period) if key else None
+                if use_factory:
+                    current = factory_lookup.FactoryRows()
                 fresh = {}
                 for index in indices:
                     self.check()
@@ -599,7 +621,7 @@ class Worker(QThread):
                     failed += 1
                     log("该规则跳过 · " + self.erp.diagnosis(ex))
                     if "已登录" not in self.refresh_session():
-                        raise RuntimeError("请登录工厂端后重试")
+                        raise RuntimeError("请检查工厂端登录状态" if self.last_state == "待登录" else "请确认订单审核页和推单日期后重试")
                     continue
                 actual = r if r.grouped_finished else r.for_items(found)
                 if actual != r:
@@ -697,8 +719,8 @@ class Worker(QThread):
                     row_map = {}
                     entries = finished_display(rule, results[i], [b for j, b in batches if j == i],
                                                blocked, now, merged, limits is not None, row_map)
-                    for key, row in row_map.items():
-                        self.batch_rows[key] = (i, row, entries)
+                    for batch_id, row in row_map.items():
+                        self.batch_rows[batch_id] = (i, row, entries)
                     self.finished_rows.emit(i, entries.copy())
         if action == "morning":
             self.show_batch_plan(remaining, rules, {i:v for i,v in results.items() if not mode or rules[i].reason == "成品"})
@@ -857,6 +879,10 @@ class Worker(QThread):
                 elif not oil_rule(rules[index]):
                     self.result.emit(index, None, status, detail)
                 continue
+            except PendingVerification as ex:
+                if displayed:
+                    self.batch_status(b, "待核实", " · " + str(ex))
+                raise
             except MorningEnded:
                 if displayed:
                     self.batch_status(b, "任务截止", "")
@@ -898,7 +924,12 @@ class Worker(QThread):
                 self.simulated.update(x.code for x in b)
             return
         self.check()
-        rows = api.fetch(key, now, self.check, period=period)
+        if key:
+            rows = api.fetch(key, now, self.check, period=period)
+        else:
+            self.erp.ensure_scope()
+            self.erp.call("factoryLookup", kind="ready", values=[])
+            rows = factory_lookup.FactoryRows()
         until = (now + timedelta(days=1)).replace(hour=0, minute=0, second=0, microsecond=0)
         if not self.scheduled and r.morning and shift_action(now) == "morning":
             until = datetime.combine(now.date(), datetime.strptime(MORNING_END, "%H:%M").time())
@@ -925,6 +956,12 @@ class Worker(QThread):
                     return False
                 if self.decision != "submit":
                     raise InterruptedError("取消本轮提交")
+            if not key:
+                self.check_prepared(now, r)
+                fresh = factory_lookup.lookup(self.erp, (x.order for x in b))
+                self.erp.ensure_scope()
+                api.recheck_selection(b, rows, fresh)
+            elif mode == 1:
                 fresh = api.fetch(key, now, lambda: self.check_prepared(now, r), period=period)
                 api.recheck_selection(b, rows, fresh)
             self.check_prepared(now, r)

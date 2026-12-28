@@ -15,7 +15,8 @@ function fangguoPage(cmd) {
   function info(){
     if(location.origin!=="https://fangguo.com"||location.pathname!=="/factory/usual/orderReview")fail("请返回方果订单审核页");
     const t=document.body.innerText;
-    if(!t.includes("批次管理")||!t.includes("订单审核")||/密码登录|扫码登录|登录已失效/.test(t))fail("请在 Edge 登录工厂端");
+    if(/密码登录|扫码登录|登录已失效/.test(t))fail("登录已失效");
+    if(!t.includes("批次管理")||!t.includes("订单审核"))fail("审核页菜单未就绪");
     const factory=t.slice(0,300).match(/[（(]\s*(\d+)\s*[）)]/)?.[1];
     if(!factory)fail("无法确认工厂编号，请展开左侧菜单");
     const editor=one(all(".el-date-editor").filter(e=>e.parentElement.innerText.includes("推单日期")),"请展开筛选区并选择推单日期");
@@ -520,6 +521,17 @@ function fangguoPage(cmd) {
     const layout=one(all("label").filter(e=>/^排版方案/.test(text(e))),"排版方案不明确");
     if(!layout.querySelector("input")?.checked||!layoutMatches(layout))fail("排版方案不一致");
   }
+  function reviewAction(){
+    const title="审核并生成批次";
+    const candidates=all("button").filter(b=>text(b)===title || /^审核并生成批次\s*\|$/.test(text(b)));
+    if(!candidates.length)fail("未找到审核并生成批次按钮");
+    const button=one(candidates,"找到多个审核并生成批次按钮");
+    if(button.matches(":disabled,[aria-disabled=true],.is-disabled"))fail("审核按钮不可用");
+    if(text(button)===title)return button;
+    // 分体按钮的右侧是菜单，事件绑定在左侧文字区。
+    return one(all(":scope > span > div:first-child",button).filter(e=>text(e)===title),
+               "无法唯一定位审核按钮左侧文字区");
+  }
   // A status read needs no timers or second WebEngine round trip.
   if(cmd.op==="status"){
     try{return info()}catch(e){return {error:e.message}}
@@ -618,8 +630,7 @@ function fangguoPage(cmd) {
       let submit;
       try{
         await verifySelection();
-        submit=one(all("button").filter(b=>text(b)==="审核并生成批次"),"审核按钮不唯一");
-        if(submit.disabled)fail("审核按钮不可用");
+        submit=reviewAction();
         if(cmd.submitUntil && Date.now()>=cmd.submitUntil)fail("已到提交截止时间");
       }catch(error){
         try{
@@ -640,7 +651,7 @@ function fangguoPage(cmd) {
           const label=layoutLabel();
           if(selected()!==cmd.codes.length || busy() || !label.querySelector("input")?.checked ||
              !layoutMatches(label) || !submit.isConnected || submit.disabled ||
-             one(all("button").filter(b=>text(b)==="审核并生成批次"),"审核按钮不唯一")!==submit)
+             reviewAction()!==submit)
             fail("页面状态变化，请重新核对");
         }catch(e){return {notClicked:true,reason:e.message}}
         submit.click();

@@ -24,7 +24,7 @@ class OrderChanges(TestCase):
         self.w.unread_batches = 0
 
     def run_batches(self, batches, mode=0):
-        self.w.process_batches([(0, b) for b in batches], self.rules, mode, "", NOW, None, True)
+        self.w.process_batches([(0, b) for b in batches], self.rules, mode, "test" if mode else "", NOW, None, True)
 
     def test_equal_count_but_replaced_code_skips_before_selection(self):
         different = self.batch[:-1] + [replace(self.batch[-1], code="new")]

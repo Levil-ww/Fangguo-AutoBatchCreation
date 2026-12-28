@@ -162,7 +162,7 @@ class Window(QWidget):
         self.key = QLineEdit()
         self.key.textChanged.connect(lambda: self.apistate.setText("API · 未测试"))
         self.key.setEchoMode(QLineEdit.Password)
-        self.key.setPlaceholderText("填写工厂 API Key，普通模拟可留空")
+        self.key.setPlaceholderText("留空使用工厂网页登录核验")
         self.build_settings(home)
         self.manual_quantity = QCheckBox("手动选量（忽略最低张数）")
         self.manual_quantity.setToolTip("默认按正式规则模拟。勾选后仅在非早班手动模拟时自选数量。")
@@ -393,7 +393,7 @@ class Window(QWidget):
         section(3, "执行方式", self.trigger, self.interval, hint, self.plan_button, self.today)
         describe_trigger(self.trigger.currentIndex())
         self.key.setMaximumWidth(500)
-        section(4, "官方接口", self.key, "真实提交前需填写，模拟可留空",
+        section(4, "官方接口", self.key, "留空用工厂端核验，填 Key 用官方接口",
                 action=button("只读测试", lambda: self.start("test")))
 
     def plan_view(self):
@@ -952,8 +952,6 @@ class Window(QWidget):
         trigger = self.trigger.currentIndex()
         mode = self.mode.currentIndex()
         plan = self.plan_view()
-        if mode and not plan.boot[1]:
-            return QMessageBox.warning(self, "真实提交", "请先填写工厂 API Key")
         scope = self.observed_scope()
         if (mode or trigger) and (not scope or scope[0] != plan.boot[2] or "已登录" not in self.webstate.text()):
             return QMessageBox.warning(self, "启动检查", "请等待登录识别并确认工厂、推单日期。")
@@ -972,6 +970,8 @@ class Window(QWidget):
             prompt = f"确认工厂 {plan.boot[2]} 的订单已同步？仅今日自动审核建批，不再逐批确认。"
         if scope:
             detail = f"\n工厂 {scope[0]} · 推单日期 {' 至 '.join(scope[1])}" + detail
+        if mode:
+            detail += "\n核验方式：" + ("官方 API Key" if plan.boot[1] else "工厂端网页登录")
         if mode and not confirm(self, "开启真实操作", prompt + detail):
             return
         self.store.put("interval", self.interval.value())
@@ -994,8 +994,8 @@ class Window(QWidget):
         if manual:
             if self.busy or self.schedule:
                 return
-            if not factory or factory != self.worker.factory_id or "已登录" not in self.webstate.text() or (mode and not key):
-                return QMessageBox.warning(self, "立即执行", "请登录工厂，真实提交需填写 API Key。")
+            if not factory or factory != self.worker.factory_id or "已登录" not in self.webstate.text():
+                return QMessageBox.warning(self, "立即执行", "请登录工厂并确认工厂编号。")
             plan.refresh(now)
             if t["id"] in plan.records and not plan.records[t["id"]].endswith("已跳过"):
                 return QMessageBox.warning(self, "今日已处理", plan.records[t["id"]])
