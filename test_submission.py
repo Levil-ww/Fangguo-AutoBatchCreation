@@ -140,3 +140,122 @@ class Submission(TestCase):
                 w.browser = None
                 w.close()
                 w.store.db.close()
+
+    def test_stop_between_record_and_dispatch(self):
+        record = self.w.store.record
+        def stop(*args, **kw):
+            job = record(*args, **kw)
+            self.w.stop.set()
+            return job
+        with patch.object(self.w.store, "record", stop), self.assertRaises(InterruptedError):
+            self.execute_batch([self.rows,self.rows])
+        self.assertEqual(self.events,["prepare","ask","release"])
+        self.assertFalse(self.w.store.pending())
+        self.assertFalse(self.w.store.blocked())
+
+    def test_lost_reply_keeps_lock(self):
+        call = self.w.erp.call
+        def lost(op, **options):
+            if op == "submit":
+                raise TimeoutError("unknown")
+            return call(op, **options)
+        self.w.erp.call = lost
+        with self.assertRaises(TimeoutError):
+            self.execute_batch([self.rows,self.rows])
+        self.assertEqual(self.w.store.blocked(), {"a","b"})
+        self.assertTrue(self.w.store.pending())
+        self.assertNotIn("release",self.events)
+
+    def test_scope_changed_before_query(self):
+        from connected import ConnectionLost
+        self.w.erp.login = Mock()
+        for factory,dates in [("2",["a","b"]),("1",["a","c"])]:
+            self.w.erp.scope = dict(factory=factory,dates=dates)
+            with self.assertRaises(ConnectionLost):
+                self.w.execute("run",[Rule()],1,"key",60,"1",expected_scope=("1",("a","b")))
+        self.w.erp.query.assert_not_called()
+
+    def test_browser_stop_before_commit(self):
+        import time,queue
+        from embedded import Browser, QUrl, URL
+        browser = Mock(closed=False,loaded=True,seq=1,script="function check(){}")
+        browser.url.return_value = QUrl(URL)
+        browser.can_commit.return_value = False
+        reply = queue.Queue()
+        with patch("embedded.QTimer.singleShot") as timer:
+            Browser.request(browser,(dict(op="submit",allowSubmit=True,expires=time.time()*1000+7000),reply))
+            timer.call_args.args[1]()
+            js = browser.page().runJavaScript
+            js.call_args.args[-1]('{"awaitingCommit":true}')
+            self.assertTrue(reply.get_nowait()["notClicked"])
+            self.assertTrue(js.call_args.args[0].startswith("delete globalThis."))
+
+    def test_sync_external_never_releases_pending(self):
+        db = self.w.store
+        db.remember_query(self.now,"1",True,self.batch)
+        db.record(Rule(),self.batch[1:],factory="1")
+        self.assertEqual(db.sync_audited(self.now,"2",self.complete),0)
+        self.assertEqual(db.sync_audited(self.now,"1",dict(self.complete,a=row("wrong","N1"))),1)
+        self.assertEqual(db.sync_audited(self.now,"1",self.complete),2)
+        self.assertEqual(db.sync_audited(self.now,"1",self.complete),2)
+        result = db.overview(str(self.now.date()),False)
+        self.assertCountEqual([r[1] for r in result],["ERP 已建批","待核实"])
+        self.assertEqual(db.blocked(),{"b"})
+
+    def test_simulation_factory_switch(self):
+        w = self.w
+        w.erp = Mock()
+        w.erp.counts = (2,2)
+        w.erp.query.return_value = self.batch
+        for factory in ("A","B","A"):
+            w.factory_id = factory
+            w.execute("node",[Rule(node=True,minimum=1)],0,"",60)
+        self.assertEqual(w.erp.prepare.call_count,2)
+        self.assertEqual(w.erp.submit.call_count,0)
+
+    def test_single_use_final_authorization(self):
+        from pathlib import Path
+        from playwright.sync_api import sync_playwright
+        js = Path("factory.js").read_text(encoding="utf8").replace(
+            "    const current=info();", "    return; const current=info();")
+        with sync_playwright() as pw:
+            browser = pw.chromium.launch(channel="msedge")
+            page = browser.new_page()
+            page.set_content("""<div>全部结果(1条) 已选 1 条</div>
+                <label>排版方案<input type="checkbox" checked></label><span class="el-select__wrapper">生产</span>
+                <div class="order-review-table-wrap"><div class="vue-recycle-scroller" style="height:200px;overflow:auto">
+                <div class="virtual-table-row-th"></div><div class="virtual-table-row-tr"></div></div></div>
+                <button onclick="window.clicks++">审核并生成批次</button>
+                <script>window.clicks=0;
+                const cols=['序号','推送时间','订单号','条码','材质','颜色','审核状态','挂起状态'];
+                document.querySelector('.virtual-table-row-th').innerHTML=cols.map(c=>'<span class="virtual-table-row-td">'+c+'</span>').join('');
+                document.querySelector('.virtual-table-row-tr').innerHTML=cols.map(c=>'<span>1</span>').join('')+'<input type="checkbox" checked>';
+                </script>""")
+            cmd = dict(op="submit",codes=["1"],layout="生产",allowSubmit=True,commitKey="testCommit")
+            self.assertEqual(page.evaluate("("+js+")",cmd),{"awaitingCommit":True})
+            self.assertEqual(page.evaluate("window.clicks"),0)
+            self.assertEqual(page.evaluate("window.testCommit()"),{"clicked":True})
+            self.assertEqual(page.evaluate("typeof window.testCommit"),"undefined")
+            self.assertEqual(page.evaluate("("+js+")",cmd),{"awaitingCommit":True})
+            page.evaluate("document.querySelector('button').disabled=true")
+            self.assertTrue(page.evaluate("window.testCommit()")["notClicked"])
+            self.assertEqual(page.evaluate("window.clicks"),1)
+            browser.close()
+
+    def test_sync_scope_and_program_source(self):
+        from connected import ConnectionLost
+        w=self.w
+        w.factory_id="1"
+        w.store.remember_query(self.now,"1",False,self.batch)
+        scope=("1",("a","b"))
+        info=({"factory":"1","dates":["a","b"]},None)
+        w.erp.inspect=Mock(return_value=info)
+        with patch("worker.api.fetch",return_value=self.complete):
+            w.sync_audited(scope,"fake")
+            w.erp.inspect.side_effect=[info,({"factory":"2","dates":["a","b"]},None)]
+            with self.assertRaises(ConnectionLost):
+                w.sync_audited(scope,"fake")
+        day=str(self.now.date())
+        self.assertEqual(len(w.store.overview(day,False)),2)
+        self.execute_batch([self.rows,self.rows,self.complete])
+        self.assertEqual([r[7] for r in w.store.overview(day,False)],["N1 · 程序建批"]*2)

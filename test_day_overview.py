@@ -1,0 +1,199 @@
+from dataclasses import replace
+from datetime import datetime
+from unittest import TestCase
+from unittest.mock import Mock, patch
+
+from daily_plan import DailyPlan, defaults
+from engine import Item, Rule, Store
+from worker import Worker
+
+
+class DailyChecks(TestCase):
+    def setUp(self):
+        self.db = Store(":memory:")
+        self.addCleanup(self.db.db.close)
+        self.now = datetime.now().replace(hour=16, minute=0, second=0)
+        self.day = str(self.now.date())
+        self.a = Item("A","1","多件","双面格","标准",1,self.now)
+        self.b = replace(self.a, code="2", material="吸水皮革")
+        self.c = replace(self.b, code="3", order="C")
+        self.w = Worker(None)
+        self.w.store = self.db
+        self.w.factory_id = "123"
+
+    def test_old_stop_does_not_cancel_sync(self):
+        self.w.stop.set()
+        out = []
+        self.w.sync_ready.connect(lambda jobs,note: out.append((jobs,note)))
+        with patch("api.httpx.Client") as client:
+            post = client.return_value.__enter__.return_value.post
+            post.return_value.json.return_value = dict(code=0,data=[
+                dict(tid="A", tradeOrderItems=[dict(barcodeInfoList=[dict(barcode="1",batchNo="N1")])])])
+            self.w.sync_batches([(7,self.day,[("A","1")])],"fake")
+            self.assertEqual(post.call_count,1)
+            self.assertTrue(self.w.stop.is_set())
+            self.assertEqual(out,[([(7,"N1")],"")])
+            self.w.closing.set()
+            with self.assertRaises(InterruptedError):
+                self.w.sync_batches([(7,self.day,[("A","1")])],"fake")
+            self.assertEqual(post.call_count,1)
+
+    def test_window_expires_in_queue(self):
+        last = defaults()[-1]
+        for minute in [10, 11, 25]:
+            p = DailyPlan(self.db,[last],(1,"",str(minute)))
+            p.collect(self.now)
+            result = p.take(self.now.replace(minute=minute))
+            if minute == 10:
+                self.assertEqual(result,last)
+            else:
+                self.assertIsNone(result)
+                self.assertIn("已跳过",p.records["last"])
+
+    def test_point_blocked_by_earlier_task(self):
+        pu = defaults()[1]
+        p = DailyPlan(self.db,[pu],(1,"","123"))
+        p.collect(self.now.replace(hour=9))
+        self.assertIsNone(p.take(self.now.replace(hour=9,minute=1)))
+
+    def run_skip(self, minimum, after):
+        rules = [Rule(reason="多件",materials=m,node=True,minimum=minimum)
+                 for m in ("双面格","吸水皮革")]
+        self.w.process_one = Mock(side_effect=[False,None])
+        self.w.process_batches([(0,[self.a])],rules,1,"",self.now,None,True)
+        self.w.process_batches([(1,after)],rules,1,"",self.now,None,True)
+
+    def test_skip_also_blocks_next_phase(self):
+        self.run_skip(1,[self.b])
+        self.assertEqual(self.w.process_one.call_count,1)
+        self.assertEqual(self.w.held_orders,{"A"})
+
+    def test_skip_preserves_unrelated_order(self):
+        self.run_skip(1,[self.b,self.c])
+        self.assertEqual(self.w.process_one.call_args.args[1],[self.c])
+        self.assertEqual(self.w.held_orders,{"A"})
+
+    def test_skip_respects_minimum(self):
+        self.run_skip(2,[self.b,self.c])
+        self.assertEqual(self.w.process_one.call_count,1)
+        self.assertEqual(self.w.held_orders,{"A","C"})
+
+    def test_overview_isolated_and_deduplicated(self):
+        self.db.remember_query(self.now,"123",False,[self.a,self.b,replace(self.c,ok=False)])
+        self.db.remember_query(self.now,"123",False,[self.b])
+        self.db.remember_query(self.now,"456",False,[self.b])
+        self.db.remember_query(self.now,"123",True,[self.a])
+        for _ in range(2):
+            self.db.record(Rule(),[self.a],"模拟","123")
+        self.db.record(Rule(),[self.c],"演示")
+        job = self.db.record(Rule(),[self.a],factory="123")
+        self.assertCountEqual([r[1] for r in self.db.overview(self.day,False)],
+                              ["待核实","未入批","未入批","异常或暂缓"])
+        self.db.finish(job,"N7")
+        self.assertCountEqual([r[1] for r in self.db.overview(self.day,False)],
+                              ["已核实","未入批","未入批","异常或暂缓"])
+        self.assertEqual([r[1] for r in self.db.overview(self.day,True)],["已模拟"])
+        self.assertFalse(self.db.overview("2020-01-01",False))
+
+    def test_failed_read_keeps_last_snapshot(self):
+        from tempfile import TemporaryDirectory
+        from pathlib import Path
+        with TemporaryDirectory() as folder, patch("worker.ConnectedERP") as erp:
+            root = Path(folder)
+            worker = Worker(root)
+            messages = []
+            worker.audited_ready.connect(messages.append)
+            erp.return_value.call.side_effect = [
+                dict(factory="123", rows=[dict(no="Q1", time="08:07:40", qty=85)]),
+                ValueError("未读全批次")]
+            worker.queue.put(("batchList",))
+            worker.queue.put(("batchList",))
+            worker.queue.put(None)
+            worker.run()
+            self.assertIn("同步失败", messages[-1])
+            db = Store(root / "jobs.db")
+            try:
+                self.assertEqual(db.batch_overview(self.day)[1][0][2], "Q1")
+            finally:
+                db.db.close()
+
+    def test_api_orders_without_barcodes(self):
+        self.w.erp = Mock()
+        self.w.erp.inspect.return_value = (dict(factory="123", dates=["a", "b"]), None)
+        with patch("api.httpx.Client") as client:
+            post = client.return_value.__enter__.return_value.post
+            post.return_value.json.return_value = dict(code=0, data=[dict(tid="A", tradeOrderItems=[{}])])
+            result = self.w.sync_audited(("123", ("a", "b")), "fake")
+            self.assertIn("1 单、0 个条码", result)
+
+    def test_batch_snapshot(self):
+        from PySide6.QtWidgets import QApplication
+        from overview import DayOverview
+        app = QApplication.instance() or QApplication([])
+        self.db.finish(self.db.record(Rule(), [self.a], factory="123"), "Q1", "程序建批")
+        self.db.finish(self.db.record(Rule(), [self.b], factory="456"), "Q2", "程序建批")
+        self.db.record(Rule(), [self.c], factory="123")
+        self.db.put("latest_batch_list", dict(day=self.day, factory="123", checked="09:30:00",
+                    rows=[dict(no="Q1", time="08:07:40", qty=85), dict(no="Q2", time="08:07:36", qty=90)]))
+        view = DayOverview(self.db)
+        self.addCleanup(view.close)
+        view.mode.setCurrentIndex(2)
+        self.assertIn("2 批 · 175 张面单", view.metrics.button(0).text())
+        view.metrics.button(1).click()
+        self.assertEqual(view.orders, ["Q1"])
+        view.metrics.button(2).click()
+        self.assertEqual(view.orders, ["Q2"])
+        self.assertIn("3", self.db.blocked())
+        self.assertEqual(self.db.batch_overview("2020-01-01"), (None, []))
+        view.search.setText("Q2")
+        view.mode.setCurrentIndex(0)
+        self.assertEqual(view.table.rowCount(), 3)
+
+    def test_batch_pages(self):
+        from pathlib import Path
+        from playwright.sync_api import sync_playwright
+        source = "(" + Path("factory.js").read_text(encoding="utf8") + ")"
+        with sync_playwright() as pw:
+            browser = pw.chromium.launch(channel="msedge")
+            page = browser.new_page()
+            source = source.replace('location.origin!=="https://fangguo.com" || !location.pathname.startsWith("/factory/")', 'false')
+            page.set_content("""
+              方果(10732) 按批次展示 按日期展示 全部结果(2条)
+              <button>搜索</button>
+              <div class="el-date-editor"><input value="2026-12-28 00:00:00"><input value="2026-12-28 23:59:59"></div>
+              <table><thead><tr><th>序号</th><th>合批次时间</th><th>批次号</th><th>打印面单</th></tr></thead>
+              <tbody><tr><td>1</td><td>2026-12-28 08:07:40</td><td id="no">26122804<br>Q</td><td>74/85</td></tr></tbody></table>
+              <div class="el-pagination"><div class="el-pager"><span id="pg" class="is-active">1</span></div>
+              <button class="btn-next" onclick="pg.textContent='2';no.textContent='26122803Q'">下一页</button></div>""")
+            args = dict(op="batchList", day="2026-12-28", expires=4102444800000)
+            data = page.evaluate(source, args)
+            self.assertEqual(data.get("factory"), "10732", data)
+            self.assertEqual([(r["no"], r["qty"]) for r in data["rows"]], [("26122804Q",85), ("26122803Q",85)])
+            self.assertIn("第一页", page.evaluate(source, args)["error"])
+            self.assertIn("今天全天", page.evaluate(source, dict(args, day="2026-12-29"))["error"])
+            browser.close()
+
+    def test_overview_controls(self):
+        from PySide6.QtWidgets import QApplication
+        from PySide6.QtCore import Qt
+        from overview import DayOverview
+        app = QApplication.instance() or QApplication([])
+        self.db.remember_query(self.now,"123",False,[self.a,self.b])
+        self.db.record(Rule(),[self.c],factory="123")
+        view = DayOverview(self.db)
+        view.setAttribute(Qt.WA_DontShowOnScreen)
+        self.addCleanup(view.close)
+        view.show()
+        app.processEvents()
+        self.assertEqual(view.table.rowCount(),3)
+        view.metrics.button(2).click()
+        self.assertEqual(view.table.rowCount(),2)
+        self.assertEqual(view.orders,["A"])
+        view.search.setText("吸水")
+        self.assertEqual(view.table.rowCount(),1)
+        view.mode.setCurrentIndex(1)
+        self.assertEqual(view.table.rowCount(),0)
+        self.assertTrue(view.metrics.button(4).isHidden())
+        self.db.record(Rule(),[self.c],"模拟","123")
+        view.check_refresh()
+        self.assertEqual(view.orders,["C"])
