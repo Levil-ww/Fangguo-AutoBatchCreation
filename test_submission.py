@@ -190,6 +190,26 @@ class Submission(TestCase):
             self.assertTrue(reply.get_nowait()["notClicked"])
             self.assertTrue(js.call_args.args[0].startswith("delete globalThis."))
 
+    def test_commit_transport(self):
+        import time, queue
+        from embedded import Browser, QUrl, URL
+        for reply, expected in [('{"clicked":true}', {"clicked": True}),
+                                ('{"notClicked":true}', {"notClicked": True}),
+                                ('', {"commitUnknown": True})]:
+            browser = Mock(closed=False, loaded=True, seq=1, script="function check(){}")
+            browser.url.return_value = QUrl(URL)
+            browser.can_commit.return_value = True
+            answer = queue.Queue()
+            with patch("embedded.QTimer.singleShot") as timer:
+                Browser.request(browser, (dict(op="submit", allowSubmit=True,
+                                               expires=time.time()*1000+7000), answer))
+                timer.call_args.args[1]()
+                js = browser.page().runJavaScript
+                js.call_args.args[-1]('{"awaitingCommit":true}')
+                self.assertIn("JSON.stringify(", js.call_args.args[0])
+                js.call_args.args[-1](reply)
+                self.assertEqual(answer.get_nowait(), expected)
+
     def test_sync_external_never_releases_pending(self):
         db = self.w.store
         db.remember_query(self.now,"1",True,self.batch)

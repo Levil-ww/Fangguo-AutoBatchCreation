@@ -349,8 +349,12 @@ class ConnectedERP:
         response = self.call("submit", allowSubmit=True, **args)
         if response.get("notClicked") is True:
             raise NotSubmitted(response.get("reason") or response.get("error") or "审核未点击")
-        if not response.get("clicked"):
+        if response.get("commitUnknown") is True:
+            self.report("未收到明确点击结果，仅反查整批条码，不重复提交")
+        elif not response.get("clicked"):
             raise ValueError("提交状态未知")
+        else:
+            self.report(f"已点击审核，正在逐码核验本批 {len(b)} 码")
         error = None
         for attempt in range(5):
             time.sleep(2)

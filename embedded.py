@@ -149,10 +149,16 @@ class Browser(QWebEngineView):
                 # 此后点击可能已经发生。回调丢失或结果不明必须保持锁定。
                 def committed(reply):
                     restore()
-                    answer.put(reply if isinstance(reply, dict) else {"error": "未收到提交结果"})
+                    try:
+                        result = json.loads(reply)
+                    except (TypeError, ValueError):
+                        result = None
+                    if not isinstance(result, dict) or (result.get("clicked") is True) == (result.get("notClicked") is True):
+                        result = {"commitUnknown": True}
+                    answer.put(result)
                 self.page().runJavaScript(
-                    f"globalThis.{token} ? globalThis.{token}() : "
-                    "({notClicked:true,reason:'提交授权已失效'})", 1, committed)
+                    f"JSON.stringify(globalThis.{token} ? globalThis.{token}() : "
+                    "({notClicked:true,reason:'提交授权已失效'}))", 1, committed)
                 return
             if cmd["op"] == "submit" and "error" in result:
                 result["notClicked"] = True

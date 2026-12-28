@@ -125,6 +125,17 @@ class FactoryFlow(TestCase):
                          [("已核实", "N")])
         self.assertEqual(self.events.count("submit"), 1)
 
+    def test_unknown_commit_only_rechecks(self):
+        def unknown(op, **kwargs):
+            result = self.call(op, **kwargs)
+            return {"commitUnknown": True} if op == "submit" else result
+        self.w.erp.call = unknown
+        self.execute()
+        self.assertEqual(self.events.count("submit"), 1)
+        self.assertEqual(self.events[-3:], ["code", "batch", "status"])
+        self.assertEqual(self.w.store.db.execute("select status,batch from history").fetchone(),
+                         ("已核实","N"))
+
     def test_unrelated_child_stays_locked(self):
         self.detail[0]["tid"] = "unrelated"
         with self.assertRaisesRegex(ValueError, "保留待核实"):
