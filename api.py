@@ -57,11 +57,21 @@ def fetch(key, day, check, audited=False, stats=None, period=None):
     raise ValueError("超出查询页数限制")
 
 
+class MissingBarcodes(ValueError):
+    pass
+
+
 def enrich(items, rows, partners=None, batched=None):
+    items = list(items)
+    codes = {x.code for x in items}
+    missing = codes.difference(rows)
+    if missing:
+        raise MissingBarcodes(
+            f"网页待审 {len(codes)} 码，接口共返回 {len(rows)} 码，未覆盖 {len(missing)} 码。"
+            "请核对 Key 所属工厂、授权部门、推单日期及订单同步情况。"
+        )
     out = []
     for x in items:
-        if x.code not in rows:
-            raise ValueError("接口未覆盖待审核条码，无法核对张数和状态")
         t, line, info, n = rows[x.code]
         if str(t["tid"]) != x.order:
             raise ValueError("订单与条码不一致")

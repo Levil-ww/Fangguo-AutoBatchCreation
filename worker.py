@@ -557,10 +557,19 @@ class Worker(QThread):
                 self.result.emit(i, None, "查询中", "")
                 log("查询 · " + r.label)
                 try:
-                    if not mode and isinstance(self.erp, ConnectedERP):
+                    if mode:
+                        try:
+                            found = self.erp.query(r, rows)
+                        except api.MissingBarcodes as missing:
+                            log(f"{missing} 正在按原推单日期复查接口和网页。")
+                            self.check()
+                            rows = self.lookup(key, now, period)
+                            self.check()
+                            found = self.erp.query(r, rows)
+                    elif isinstance(self.erp, ConnectedERP):
                         found = self.erp.query(r, rows or None, preview=True)
                     else:
-                        found = self.erp.query(r, rows if rows or mode else None)
+                        found = self.erp.query(r, rows or None)
                 except Exception as ex:
                     reason = self.erp.diagnosis(ex)
                     status = "列表未读全" if "缺少序号" in str(ex) else "查询异常"
