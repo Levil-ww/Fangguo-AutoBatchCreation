@@ -147,7 +147,7 @@ class DailyChecks(TestCase):
         self.assertEqual(self.db.batch_overview("2020-01-01"), (None, []))
         view.search.setText("Q2")
         view.mode.setCurrentIndex(0)
-        self.assertEqual(view.table.rowCount(), 3)
+        self.assertEqual(view.summary.rowCount(), 3)
 
     def test_batch_pages(self):
         from pathlib import Path
@@ -185,15 +185,50 @@ class DailyChecks(TestCase):
         self.addCleanup(view.close)
         view.show()
         app.processEvents()
-        self.assertEqual(view.table.rowCount(),3)
+        self.assertEqual(view.summary.rowCount(),3)
         view.metrics.button(2).click()
-        self.assertEqual(view.table.rowCount(),2)
+        self.assertEqual(view.summary.rowCount(),2)
         self.assertEqual(view.orders,["A"])
         view.search.setText("吸水")
-        self.assertEqual(view.table.rowCount(),1)
+        self.assertEqual(view.summary.rowCount(),1)
         view.mode.setCurrentIndex(1)
-        self.assertEqual(view.table.rowCount(),0)
+        self.assertEqual(view.summary.rowCount(),0)
         self.assertTrue(view.metrics.button(4).isHidden())
         self.db.record(Rule(),[self.c],"模拟","123")
         view.check_refresh()
         self.assertEqual(view.orders,["C"])
+
+    def test_large_group_and_product_search(self):
+        from PySide6.QtWidgets import QApplication
+        from overview import DayOverview
+        from order_rows import parse
+        app = QApplication.instance() or QApplication([])
+        item, = parse([dict(订单号="A", 条码="1", 商品编码="双面格-标准-30x80-花",
+                           店铺名称="花木旗舰店", 材质="双面格", 颜色="标准", 单多="单件",
+                           审核状态="未审核", 推送时间=self.now.strftime("%Y-%m-%d %H:%M:%S"))], "单件")
+        self.db.remember_query(self.now, "123", False, (
+            replace(item, code=str(i), order=str(i // 2)) for i in range(4202)))
+        view = DayOverview(self.db)
+        self.addCleanup(view.close)
+        view.reload()
+        self.assertEqual(view.summary.rowCount(), 1)
+        self.assertEqual(view.summary.item(0, 2).text(), "2,101")
+        self.assertEqual(view.summary.item(0, 3).text(), "4,202")
+        view.search.setText("花木")
+        view.summary.cellClicked.emit(0, 6)
+        self.assertEqual(view.table.rowCount(), 100)
+        self.assertEqual(view.table.item(0, 2).text(), "双面格-标准-30x80-花")
+        self.assertEqual(view.table.item(0, 3).text(), "花木旗舰店")
+        view.next_page.click()
+        self.assertEqual(view.page, 1)
+        self.assertEqual(len(view.orders), 2101)
+        view.search.setText("30x80")
+        self.assertEqual(view.page, 0)
+        view.back.click()
+        self.assertEqual(view.summary.rowCount(), 1)
+        self.db.finish(self.db.record(Rule(), [item], factory="456"), "B1", "程序建批")
+        view.reload()
+        view.metrics.button(1).click()
+        view.summary.cellClicked.emit(0, 6)
+        self.assertEqual([view.table.item(0, i).text() for i in range(4)],
+                         ["A", "1", "双面格-标准-30x80-花", "花木旗舰店"])

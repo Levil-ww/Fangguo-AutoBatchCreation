@@ -4,7 +4,23 @@ from PySide6.QtWidgets import (
     QApplication, QButtonGroup, QComboBox, QHBoxLayout, QLabel, QLineEdit,
     QPushButton, QVBoxLayout, QWidget,
 )
-from ui_tables import DataTable, cell
+from ui_tables import DataTable, StatusDelegate, cell
+
+
+PAGE_SIZE = 100
+
+
+def group_key(row):
+    return row[6], row[1], row[4]
+
+
+def summarize(items):
+    groups = {}
+    for row in items:
+        groups.setdefault(group_key(row), []).append(row)
+    priority = {"待核实": 0, "异常或暂缓": 1, "未入批": 2}
+    return sorted(groups.items(), key=lambda pair: (
+        priority.get(pair[0][1], 3), -len(pair[1]), pair[0]))
 
 
 class DayOverview(QWidget):
@@ -16,6 +32,8 @@ class DayOverview(QWidget):
         self.store = store
         self.rows = []
         self.version = None
+        self.group = None
+        self.page = 0
         layout = QVBoxLayout(self)
         layout.setContentsMargins(18, 16, 18, 14)
         layout.setSpacing(12)
@@ -57,17 +75,20 @@ class DayOverview(QWidget):
             cards.addWidget(button, 1)
             self.metrics.addButton(button, index)
         self.metrics.button(0).setChecked(True)
-        self.metrics.idClicked.connect(self.render)
+        self.metrics.idClicked.connect(self.show_summary)
         layout.addLayout(cards)
         self.hint = QLabel()
         self.hint.setWordWrap(True)
         self.hint.setStyleSheet("color:#506780")
         layout.addWidget(self.hint)
         tools = QHBoxLayout()
+        self.back = QPushButton("返回汇总")
+        self.back.clicked.connect(self.show_summary)
+        tools.addWidget(self.back)
         self.search = QLineEdit()
         self.search.setClearButtonEnabled(True)
         self.search.setPlaceholderText("查订单号、条码、材质或批次号")
-        self.search.textChanged.connect(self.render)
+        self.search.textChanged.connect(self.reset_page)
         tools.addWidget(self.search, 1)
         self.counter = QLabel()
         tools.addWidget(self.counter)
@@ -75,10 +96,29 @@ class DayOverview(QWidget):
         self.copy.clicked.connect(self.copy_orders)
         tools.addWidget(self.copy)
         layout.addLayout(tools)
+        self.summary = DataTable(
+            ["状态", "材质", "订单数", "张数", "工厂", "最近记录", "明细"],
+            (17, 23, 12, 12, 12, 12, 12), (118, 110, 84, 80, 76, 90, 96), compact=True)
+        self.summary.setItemDelegateForColumn(0, StatusDelegate(self.summary))
+        self.summary.cellDoubleClicked.connect(self.open_group)
+        self.summary.cellClicked.connect(self.click_summary)
+        layout.addWidget(self.summary, 1)
         self.table = DataTable(
-            ["记录时间", "状态", "订单号", "条码", "材质", "挂起原因", "工厂", "批次号 / 说明"],
-            (10, 11, 17, 15, 12, 9, 8, 18), (84, 98, 132, 108, 98, 84, 68, 136), compact=True)
+            ["订单号", "条码", "商品编码", "店铺名称", "挂起原因", "批次号 / 说明", "记录时间"],
+            (18, 12, 26, 16, 8, 12, 8), (175, 120, 210, 156, 88, 144, 90), compact=True)
         layout.addWidget(self.table, 1)
+        self.pager = QWidget()
+        pages = QHBoxLayout(self.pager)
+        pages.setContentsMargins(0, 0, 0, 0)
+        pages.addStretch()
+        self.previous = QPushButton("上一页")
+        self.next_page = QPushButton("下一页")
+        self.page_info = QLabel()
+        self.previous.clicked.connect(lambda: self.move_page(-1))
+        self.next_page.clicked.connect(lambda: self.move_page(1))
+        for control in (self.previous, self.page_info, self.next_page):
+            pages.addWidget(control)
+        layout.addWidget(self.pager)
         self.batch_table = DataTable(
             ["合批次时间", "来源", "批次号", "面单总数", "工厂"],
             (20, 22, 24, 16, 18), (110, 130, 130, 90, 80), compact=True)
@@ -104,6 +144,8 @@ class DayOverview(QWidget):
             self.reload()
 
     def change_mode(self):
+        self.group = None
+        self.page = 0
         self.metrics.button(0).setChecked(True)
         self.search.blockSignals(True)
         self.search.clear()
@@ -113,15 +155,16 @@ class DayOverview(QWidget):
     def reload(self):
         if self.version and self.version[0] != str(datetime.now().date()):
             self.feedback.clear()
+            self.group = None
+            self.page = 0
         self.version = self.data_version()
         day = self.version[0]
         simulate = self.mode.currentIndex() == 1
         batches = self.mode.currentIndex() == 2
         self.sync.setVisible(not simulate and not batches)
         self.batch_sync.setVisible(not simulate)
-        self.table.setVisible(not batches)
         self.batch_table.setVisible(batches)
-        self.search.setPlaceholderText("查批次号或来源" if batches else "查订单号、条码、材质或批次号")
+        self.search.setPlaceholderText("查批次号或来源" if batches else "查订单号、条码、商品编码、店铺名称、材质或批次号")
         self.copy.setText("复制筛选批次号" if batches else "复制筛选订单号")
         self.feedback.setVisible(not simulate and bool(self.feedback.text()))
         self.title.setText(day + "   当天建批总览")
@@ -147,23 +190,77 @@ class DayOverview(QWidget):
             button.setVisible(not (simulate and i >= 4))
             number = sum(1 for row in self.rows if i == 0 or row[1] == label)
             button.setText(f"{label}\n{number:,} 张")
-        self.hint.setText("点击上方数字筛选明细。本机今日查询和记录按工厂、条码去重。"
-                          + ("模拟未提交，旧版无工厂信息的记录单列。" if simulate else
-                             "已核实含本机补录。ERP 已建批仅指接口匹配的其他条码，不能据此认定操作人。"))
+        self.hint.setToolTip("本机今日查询和记录按工厂、条码去重。"
+                             + ("模拟未提交，旧版无工厂信息的记录单列。" if simulate else
+                                "已核实含本机补录。ERP 已建批仅指接口匹配的其他条码，不能据此认定操作人。"))
         self.render()
+
+    def show_summary(self):
+        self.group = None
+        self.reset_page()
+
+    def click_summary(self, row, column):
+        if column == 6:
+            self.open_group(row)
+
+    def open_group(self, row):
+        self.group = self.keys[row]
+        self.reset_page()
+
+    def reset_page(self):
+        self.page = 0
+        self.render()
+        self.table.scrollToTop()
+
+    def move_page(self, delta):
+        self.page += delta
+        self.render()
+        self.table.scrollToTop()
 
     def render(self):
         i = self.metrics.checkedId()
         text = self.search.text().strip().lower()
         items = [r for r in self.rows if (not i or r[1] == self.labels[i])
                  and (not text or any(text in str(value).lower() for value in r))]
-        self.orders = list(dict.fromkeys(str(r[2]) for r in items))
         batches = self.mode.currentIndex() == 2
-        table = self.batch_table if batches else self.table
+        detail = self.group is not None
+        self.back.setVisible(detail)
+        self.summary.setVisible(not batches and not detail)
+        self.table.setVisible(detail)
+        self.pager.hide()
+        if detail:
+            items = [r for r in items if group_key(r) == self.group]
+        self.orders = list(dict.fromkeys(str(r[2]) for r in items))
         self.copy.setEnabled(bool(items))
         self.counter.setText(f"{len(self.orders):,} 单 · {len(items):,} 张" if items else "暂无匹配记录")
-        if batches and items:
-            self.counter.setText(f"{len(items):,} 批 · {sum(r[3] for r in items):,} 张面单")
+        if batches:
+            self.hint.setToolTip("")
+            if items:
+                self.counter.setText(f"{len(items):,} 批 · {sum(r[3] for r in items):,} 张面单")
+            self.fill(self.batch_table, items)
+        elif detail:
+            factory, status, material = self.group
+            self.hint.setText(f"{status}  /  {material or '未知材质'}  /  工厂 {factory or '未知'}    ·    搜索和复制覆盖本组所有页")
+            last = max(0, (len(items) - 1) // PAGE_SIZE)
+            self.page = max(0, min(self.page, last))
+            self.previous.setEnabled(self.page > 0)
+            self.next_page.setEnabled(self.page < last)
+            self.page_info.setText(f"第 {self.page + 1} / {last + 1} 页")
+            self.pager.setVisible(last > 0)
+            start = self.page * PAGE_SIZE
+            self.fill(self.table, [(r[2], r[3], r[8], r[9], r[5], r[7], r[0])
+                                   for r in items[start:start + PAGE_SIZE]])
+        else:
+            groups = summarize(items)
+            self.keys = [key for key, rows in groups]
+            self.hint.setText(f"共 {len(groups)} 组，按状态、材质和工厂汇总。各组单数独立去重，同一订单可能跨组。")
+            self.fill(self.summary, [
+                (status, material, f"{len({r[2] for r in rows}):,}", f"{len(rows):,}",
+                 factory, rows[0][0], "查看明细")
+                for (factory, status, material), rows in groups])
+
+    @staticmethod
+    def fill(table, items):
         table.setUpdatesEnabled(False)
         try:
             table.setRowCount(len(items))
