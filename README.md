@@ -1,6 +1,10 @@
-# 方果自动建批 0.5.4 · 内置版
+# 方果自动建批 0.5.5 · 内置版
 
 首次下载源码请按下方步骤启动。已有打包版可直接运行 `FangguoBatch.exe`，保留同目录的 `_internal`。内置版无需加载扩展、启动 Edge 或注册本机通信程序。请勿与旧版同时运行。
+
+## 0.5.5 更新
+
+- 半自动或全自动查询时，若接口未覆盖网页待审条码，程序按原推单日期重新查询一次接口和网页。仍有缺失时会显示网页条码数、接口返回数和缺失数。请核对工厂、授权部门、推单日期和订单同步情况。
 
 ## 0.5.4 更新
 
@@ -157,7 +161,7 @@ python simulate_morning.py
 .\build.ps1
 ```
 
-离线回放使用模拟条码和内存数据库。打包后运行 `dist-0.5.4\FangguoBatch\FangguoBatch.exe`。分发时请复制整个 `FangguoBatch` 目录。仓库不包含打包产物、快捷方式或旧版通信程序的可执行文件。
+离线回放使用模拟条码和内存数据库。打包后运行 `dist-0.5.5\FangguoBatch\FangguoBatch.exe`。分发时请复制整个 `FangguoBatch` 目录。仓库不包含打包产物、快捷方式或旧版通信程序的可执行文件。
 
 `embedded.py` 承载网页，`factory.js` 操作内置页，`connected.py` 处理查询和核验，`order_rows.py` 解析明细，`engine.py` 负责分批。`extension` 文件夹属于旧版。
 
