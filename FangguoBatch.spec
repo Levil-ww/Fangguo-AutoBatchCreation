@@ -5,7 +5,7 @@ a = Analysis(
     ['main.py'],
     pathex=[],
     binaries=[],
-    datas=[('factory.js', '.')],
+    datas=[('factory.js', '.'), ('factory_lookup.js', '.')],
     hiddenimports=[],
     hookspath=[],
     hooksconfig={},
