@@ -125,23 +125,36 @@ class DailyTests(TestCase):
     def test_saved_morning_and_overlap_preview(self):
         from main import QApplication, Window
         from plan_dialog import PlanDialog, edit_morning
-        from PySide6.QtWidgets import QDialog, QDialogButtonBox
+        from PySide6.QtWidgets import QDialog, QDialogButtonBox, QScrollArea
         app = QApplication.instance() or QApplication([])
         with TemporaryDirectory() as folder:
             w = Window(Path(folder))
             try:
                 def save(dialog):
-                    dialog.layout().itemAtPosition(1, 4).widget().setValue(47)
+                    dialog.findChild(QScrollArea).widget().layout().itemAtPosition(1, 4).widget().setValue(47)
                     dialog.findChild(QDialogButtonBox).accepted.emit()
                 with patch.object(QDialog, "exec", save):
                     edit_morning(w)
                 self.assertEqual(w.store.get("morning_rules", [])[0]["target"], 47)
+                def move(dialog):
+                    grid = dialog.findChild(QScrollArea).widget().layout()
+                    grid.itemAtPosition(1, 9).widget().click()
+                    grid.itemAtPosition(3, 8).widget().click()
+                    dialog.findChild(QDialogButtonBox).accepted.emit()
+                with patch.object(QDialog, "exec", move):
+                    edit_morning(w)
+                saved = w.store.get("morning_rules", [])
+                self.assertEqual([r["reason"] for r in saved[:3]], ["单件","多件","单件"])
+                self.assertEqual(saved[2]["target"],47)
+                self.assertEqual(saved[0]["materials"],"双面格,防辣椒油")
                 w.rules = [Rule(materials="双面格,防辣椒油", cutoff="17:20"), Rule()]
                 w.refresh()
                 self.assertEqual(w.rt.item(1, 0).text(), "已覆盖")
                 d = PlanDialog(w, w.plan_view(), False)
                 self.assertIn("47 张", d.details.toPlainText())
+                self.assertNotIn("防辣椒油特殊款", d.details.toPlainText())
                 d.table.selectRow(2)
+                self.assertIn("防辣椒油特殊款", d.details.toPlainText())
                 self.assertIn("17:20", d.details.toPlainText())
                 self.assertNotIn("17:00", d.details.toPlainText())
             finally:

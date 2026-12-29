@@ -13,6 +13,64 @@ RULES = followup_rules([Rule(reason="多件",minimum=1),Rule(reason="成品", mi
 
 
 class Split(TestCase):
+    def test_morning_does_not_filter_shops_or_require_product_code(self):
+        from engine import independent_rules, morning_rules
+        e = ConnectedERP(Mock(), Mock(), Mock(), Mock())
+        e.period = (NOW.replace(hour=0), NOW)
+        oil = dict(PROD, 材质="防辣椒油", 型号="弧形33x47", 图号="花")
+        e.call = Mock(return_value=dict(rows=[oil, dict(oil, 条码="B", 图号="")]))
+        rule = morning_rules()[3]
+        rule.splits = independent_rules()
+        items = e.query(rule)
+        e.call.assert_called_once()
+        self.assertTrue(all(x.ok and not x.split_name for x in items))
+        self.assertEqual(len(items), 2)
+
+    def test_independent_priority_and_multiple_pools(self):
+        from engine import independent_rules
+        db = Store(":memory:")
+        self.addCleanup(db.db.close)
+        db.put("oil_split", dict(shops="淘宝/旧店", words="小弧形"))
+        legacy, = independent_rules(db)
+        self.assertEqual(legacy["shops"], "淘宝/旧店")
+        specs = [dict(legacy, name="店铺专批", material="双面格", words="扇形"),
+                 dict(legacy, name="通用款", material="双面格", shops="", words="扇形,圆形")]
+        db.put("independent_rules", specs)
+        rows = [dict(PROD, 订单号=str(i), 条码=str(i), 总件数="1", 图号=shape)
+                for i, shape in enumerate(("扇形","扇形","圆形","方形"))]
+        e = ConnectedERP(Mock(),Mock(),Mock(),Mock())
+        e.period = (NOW.replace(hour=0),NOW)
+        e.call = Mock(side_effect=[dict(rows=rows),dict(codes=["0"]),dict(rows=rows)])
+        rules = [Rule(reason="多件", node=True, minimum=1, splits=independent_rules(db))]
+        items = e.query(rules[0])
+        batches = plan(items,rules,NOW)[0]
+        self.assertEqual({rules[i].split_name:{x.code for x in b} for i,b in batches},
+                         {"":{"3"}, "店铺专批":{"0"}, "通用款":{"1","2"}})
+        rules[0].splits.reverse()
+        self.assertEqual([x.split_name for x in e.query(rules[0])], ["通用款"]*3+[""])
+        db.put("independent_rules", [])
+        self.assertEqual(independent_rules(db), [])
+
+    def test_shop_split_and_recheck(self):
+        from connected import OrderChanged
+        e = ConnectedERP(Mock(),Mock(),Mock(),Mock())
+        e.period = (NOW.replace(hour=0),NOW)
+        oil = dict(PROD, 材质="防辣椒油", 型号="裁剪有图", 图号="扇形餐垫;32.3x50CM")
+        normal = dict(oil, 条码="B", 图号="长方形餐垫")
+        other = dict(oil, 条码="C", 订单号="other", 总件数="1")
+        rows = [oil, normal, other]
+        e.call = Mock(side_effect=[dict(rows=rows), dict(codes=[oil["条码"],"B"]),
+                                   dict(rows=rows), dict(codes=[])])
+        rules = followup_rules([Rule(reason="多件", materials="双面格,防辣椒油", minimum=1)])
+        items = e.query(rules[0])
+        self.assertEqual(e.call.call_args.kwargs["shops"], ["淘宝/黑白之恋旗舰店"])
+        batches, waiting, skipped = plan(items, rules, NOW)
+        self.assertFalse(waiting or skipped)
+        self.assertEqual([(i,{x.code for x in b}) for i,b in batches],
+                         [(0,{"B","C"}),(1,{oil["条码"]})])
+        with self.assertRaises(OrderChanged):
+            e.prepare(rules[1],batches[1][1],None)
+
     def test_mixed_product_types_in_same_search(self):
         e = ConnectedERP(Mock(),Mock(),Mock(),Mock())
         e.period = (NOW.replace(hour=0),NOW)

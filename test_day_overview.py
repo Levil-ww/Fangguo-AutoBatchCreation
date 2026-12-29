@@ -198,13 +198,39 @@ class DailyChecks(TestCase):
         view.check_refresh()
         self.assertEqual(view.orders,["C"])
 
+    def test_product_code_from_review_columns(self):
+        from order_rows import parse
+        from overview import DayOverview
+        from PySide6.QtWidgets import QApplication
+        app = QApplication.instance() or QApplication([])
+        expected = ["双面格-标准-30x100-绿芜花事;30x100",
+                    "双面格-定制-定制尺寸-晚樱;21.5x96CM",
+                    "双面格-定制-裁剪有图-塞纳时光;80x140CM裁剪有图李艳玲"]
+        rows = []
+        for i, code in enumerate(expected):
+            material, color, model, design = code.split("-", 3)
+            rows.append(dict(订单号=str(i), 条码=str(i), 材质=material, 颜色=color, 型号=model,
+                             图号=design, 审核状态="未审核", 单多="单件", 推送时间=self.day+" 12:00:00"))
+        rows.extend([dict(rows[0], 条码="3", 图号="-"), dict(rows[0], 条码="4", 商品编码="ERP-原码")])
+        items = parse(rows, "单件")
+        self.assertEqual([x.product_code for x in items], expected + ["", "ERP-原码"])
+        self.db.remember_query(self.now, "123", False, items)
+        view = DayOverview(self.db)
+        self.addCleanup(view.close)
+        view.reload()
+        view.open_group(0)
+        for code in expected:
+            view.search.setText(code.split(";")[0])
+            self.assertEqual(view.table.rowCount(), 1)
+            self.assertEqual(view.table.item(0, 2).text(), code)
+
     def test_large_group_and_product_search(self):
         from PySide6.QtWidgets import QApplication
         from overview import DayOverview
         from order_rows import parse
         app = QApplication.instance() or QApplication([])
         item, = parse([dict(订单号="A", 条码="1", 商品编码="双面格-标准-30x80-花",
-                           店铺名称="花木旗舰店", 材质="双面格", 颜色="标准", 单多="单件",
+                           材质="双面格", 颜色="标准", 单多="单件",
                            审核状态="未审核", 推送时间=self.now.strftime("%Y-%m-%d %H:%M:%S"))], "单件")
         self.db.remember_query(self.now, "123", False, (
             replace(item, code=str(i), order=str(i // 2)) for i in range(4202)))
@@ -214,11 +240,11 @@ class DailyChecks(TestCase):
         self.assertEqual(view.summary.rowCount(), 1)
         self.assertEqual(view.summary.item(0, 2).text(), "2,101")
         self.assertEqual(view.summary.item(0, 3).text(), "4,202")
-        view.search.setText("花木")
+        view.search.setText("标准-30")
         view.summary.cellClicked.emit(0, 6)
         self.assertEqual(view.table.rowCount(), 100)
         self.assertEqual(view.table.item(0, 2).text(), "双面格-标准-30x80-花")
-        self.assertEqual(view.table.item(0, 3).text(), "花木旗舰店")
+        self.assertEqual(view.table.item(0, 3).text(), "单件")
         view.next_page.click()
         self.assertEqual(view.page, 1)
         self.assertEqual(len(view.orders), 2101)
@@ -231,4 +257,4 @@ class DailyChecks(TestCase):
         view.metrics.button(1).click()
         view.summary.cellClicked.emit(0, 6)
         self.assertEqual([view.table.item(0, i).text() for i in range(4)],
-                         ["A", "1", "双面格-标准-30x80-花", "花木旗舰店"])
+                         ["A", "1", "双面格-标准-30x80-花", "单件"])

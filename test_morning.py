@@ -14,11 +14,62 @@ def singles(material, n):
 
 def multiples(material, sizes):
     return [Item(f"多件-{material}-{i}", f"多件-{material}-{i}-{j}", "多件",
-                 material, "标准", 1, now, model="标准", order_total=n)
+                 material, "标准", 1, now, model="标准", order_total=n, product_code=material+"-标准-30x80-花")
             for i, n in enumerate(sizes) for j in range(n)]
 
 
 class Morning(TestCase):
+    def test_morning_holds_shaped_oil_without_blocking_followup(self):
+        from dataclasses import replace
+        from engine import Rule
+        oil, grid = multiples("防辣椒油", [2])
+        grid = replace(grid, material="双面格", product_code="双面格-标准-弧形-花")
+        normal = multiples("双面格", [2])
+        for shape in ("弧形33x47", "花大弧形", "小弧形", "扇形餐垫", ""):
+            with self.subTest(shape=shape):
+                items = [replace(oil, product_code=shape), grid, *normal]
+                batches, _, skipped = plan(items, morning_rules(), now)
+                self.assertEqual(skipped, [oil.order])
+                self.assertEqual([x for _, b in batches for x in b], normal)
+                later = Rule(reason="多件", materials="双面格,防辣椒油", minimum=1, node=True)
+                self.assertEqual(len(plan(items, [later], now)[0][0][1]), 4)
+
+    def test_morning_shape_hold_in_overview(self):
+        from dataclasses import replace
+        w = Worker(None)
+        w.store = Store(":memory:")
+        self.addCleanup(w.store.db.close)
+        w.erp = Mock(empty_reason="")
+        data = multiples("防辣椒油", [2, 2])
+        data[0] = replace(data[0], product_code="防辣椒油-标准-33x47-小弧形")
+        w.erp.query.return_value = data
+        w.erp.counts = (2,4)
+        w.execute("morning", [morning_rules()[3]], 0, "", 60)
+        self.assertEqual(w.erp.prepare.call_args.args[1], data[2:])
+        held = [r for r in w.store.overview(str(now.date()), True) if r[1]=="异常或暂缓"]
+        self.assertEqual({r[3] for r in held}, {x.code for x in data[:2]})
+        self.assertTrue(all("弧形" in r[7] for r in held))
+
+    def test_interleaved_morning_order(self):
+        w = Worker(None)
+        w.store = Store(":memory:")
+        self.addCleanup(w.store.db.close)
+        w.erp = Mock()
+        w.lookup = Mock(return_value={})
+        rules = morning_rules()
+        ordered = [rules[i] for i in (1, 5, 0, 4)]
+        def query(r, rows):
+            w.erp.counts = (1, 1)
+            if r.finished_kind:
+                return [Item(r.finished_kind, r.finished_kind, "成品", "双面格", "标准", 1, now, kind=r.finished_kind)]
+            return singles(r.materials.split(",")[0], 1)
+        w.erp.query.side_effect = query
+        w.erp.submit.return_value = "verified"
+        with patch("worker.api.fetch",return_value={}):
+            w.execute("morning",ordered,2,"dummy",60)
+        self.assertEqual([c.args[0][0].code for c in w.erp.submit.call_args_list],
+                         ["双面格0","多件","吸水皮革0","单件"])
+
     def test_morning_only_prepares_eligible_materials(self):
         from dataclasses import replace
         w = Worker(None)

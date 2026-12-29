@@ -62,7 +62,7 @@ class Followup(TestCase):
         self.assertEqual([(i,len(b)) for i,b in batches],[(0,2),(1,2)])
         self.assertFalse(waiting or skipped)
 
-    def test_chili_threshold(self):
+    def test_chili_shop_manual_limits(self):
         from unittest.mock import Mock
         from worker import Worker
         from engine import Store
@@ -82,7 +82,8 @@ class Followup(TestCase):
             def query(r, rows):
                 n = singles if r.reason == "单件" else multiples
                 data = [Item(f"{r.reason}-{i if r.reason == '单件' else i//2}",
-                             f"{r.reason}-{i}", r.reason, "防辣椒油", "标准", 1, now)
+                             f"{r.reason}-{i}", r.reason, "防辣椒油", "标准", 1, now,
+                             product_code="防辣椒油-标准-扇形-花", split_name="防辣椒油特殊款")
                         for i in range(n)]
                 data += [Item("grid-"+r.reason,"G"+r.reason,r.reason,"双面格","标准",1,now)]
                 w.erp.counts = (len(data),len(data))
@@ -98,12 +99,12 @@ class Followup(TestCase):
             w.erp.submit.assert_not_called()
             return [(r.reason,len(b)) for r,b in calls if r.materials == "防辣椒油"],entries
 
-        self.assertEqual(run(20,30)[0],[])
-        self.assertEqual(run(21,30,blocked=1)[0],[])
+        self.assertEqual(run(20,30)[0],[("单件和多件",50)])
+        self.assertEqual(run(21,30,blocked=1)[0],[("单件和多件",50)])
         self.assertEqual(run(21,30)[0],[("单件和多件",51)])
         special,entries = run(30,50,manual=True)
         self.assertEqual(special,[("单件和多件",80)])
-        self.assertIn(("单件和多件 · 防辣椒油",80),[(label,n) for _,label,n in entries])
+        self.assertIn(("独立批 · 防辣椒油特殊款 · 单件和多件",80),[(label,n) for _,label,n in entries])
         self.assertEqual(run(51,0)[0],[("单件",51)])
         self.assertEqual(run(0,52)[0],[("多件",52)])
         large,_ = run(57,60)

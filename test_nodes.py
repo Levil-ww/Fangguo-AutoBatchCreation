@@ -6,9 +6,9 @@ from order_rows import parse
 from worker import Worker
 
 
-def pieces(material, kind, n, start=0):
+def pieces(material, kind, n, start=0, special=False):
     return [Item(f"{material}{kind}{start+i}", f"{material}{kind}{start+i}", kind, material,
-                 "标准", 1, now) for i in range(n)]
+                 "标准", 1, now, product_code="防辣椒油-标准-弧形33x47-花", split_name="防辣椒油特殊款" if special else "") for i in range(n)]
 
 
 now = datetime(2026, 12, 24, 13)
@@ -96,18 +96,18 @@ class Nodes(TestCase):
 
     def test_oil_alone(self):
         rules = node_schedule([["13:00", "双面格,防辣椒油", "单件和多件"]])["13:00"]
-        items = (pieces("双面格", "单件", 60) + pieces("防辣椒油", "单件", 30)
-                 + pieces("防辣椒油", "多件", 25))
+        items = (pieces("双面格", "单件", 60) + pieces("防辣椒油", "单件", 30, special=True)
+                 + pieces("防辣椒油", "多件", 25, special=True))
         batches, waiting, skipped = plan(items, rules, now)
         self.assertFalse(waiting or skipped)
         self.assertEqual([(len(b), {x.material for x in b}) for _, b in batches],
                          [(60, {"双面格"}), (55, {"防辣椒油"})])
         self.assertEqual(len(rules), 3)
-        self.assertEqual(rules[2].label, "单件和多件 · 防辣椒油")
+        self.assertEqual(rules[2].label, "独立批 · 防辣椒油特殊款 · 单件和多件")
 
     def test_oil_keeps_order(self):
         rules = node_schedule([["13:00", "双面格,防辣椒油", "单件和多件"]])["13:00"]
-        items = (pieces("双面格", "单件", 10) + pieces("防辣椒油", "单件", 51, 100)
+        items = (pieces("双面格", "单件", 10) + pieces("防辣椒油", "单件", 51, 100, special=True)
                  + [Item("M", "M1", "单件", "双面格", "标准", 1, now),
                     Item("M", "M2", "单件", "防辣椒油", "标准", 1, now)])
         batches, waiting, skipped = plan(items, rules, now)
@@ -116,19 +116,32 @@ class Nodes(TestCase):
                          [{"双面格", "防辣椒油"}, {"防辣椒油"}])
         self.assertEqual([x.code for _, b in batches for x in b if x.order == "M"], ["M1", "M2"])
 
-    def test_oil_below_threshold(self):
+    def test_other_shop_above_old_threshold(self):
         rules = node_schedule([["13:00", "双面格,防辣椒油", "单件和多件"]])["13:00"]
         items = (pieces("双面格", "单件", 60) + pieces("防辣椒油", "单件", 30)
-                 + pieces("防辣椒油", "多件", 15))
+                 + pieces("防辣椒油", "多件", 25))
         batches, waiting, skipped = plan(items, rules, now)
         self.assertFalse(waiting or skipped)
         self.assertEqual(len(rules), 2)
         self.assertEqual([(len(b), {x.material for x in b}) for _, b in batches],
-                         [(90, {"双面格", "防辣椒油"}), (15, {"防辣椒油"})])
+                         [(90, {"双面格", "防辣椒油"}), (25, {"防辣椒油"})])
+
+    def test_oil_shop_and_shape(self):
+        from dataclasses import replace
+        rules = node_schedule([["13:00", "双面格,防辣椒油", "单件和多件"]])["13:00"]
+        base = pieces("防辣椒油","单件",1,special=True)[0]
+        data = [replace(base, order=str(i), code=str(i), product_code="防辣椒油-定制-"+shape)
+                for i, shape in enumerate(["弧形33x47","花小弧形","大弧形","裁剪有图-扇形餐垫","长方形"])]
+        data.append(replace(base, code="other", split_name=""))
+        batches, waiting, skipped = plan(data, rules, now)
+        self.assertFalse(waiting or skipped)
+        self.assertEqual([{x.code for x in b} for _, b in batches], [{"4","other"},{"0","1","2","3"}])
+        custom = [replace(r, oil_words="长方形") for r in rules[:2]]
+        self.assertEqual([x.code for i,b in plan(data,custom,now)[0] if i==2 for x in b],["4"])
 
     def test_oil_morning_unchanged(self):
         rules = morning_rules()
-        items = pieces("双面格", "单件", 60) + pieces("防辣椒油", "单件", 40)
+        items = pieces("双面格", "单件", 60) + pieces("防辣椒油", "单件", 40, special=True)
         batches, _, _ = plan(items, rules, now.replace(hour=8, minute=10))
         self.assertEqual(len(rules), 6)
         self.assertEqual([len(b) for _, b in batches], [50, 50])
@@ -138,8 +151,8 @@ class Nodes(TestCase):
         w.store = Store(":memory:")
         self.addCleanup(w.store.db.close)
         w.erp = Mock()
-        data = (pieces("双面格", "单件", 60) + pieces("防辣椒油", "单件", 30)
-                + pieces("防辣椒油", "多件", 25))
+        data = (pieces("双面格", "单件", 60) + pieces("防辣椒油", "单件", 30, special=True)
+                + pieces("防辣椒油", "多件", 25, special=True))
         def query(r, rows):
             found = [x for x in data if r.matches(x)]
             w.erp.counts = (len({x.order for x in found}), len(found))
@@ -175,8 +188,8 @@ class Nodes(TestCase):
                 w.result.connect(win.query_result)
                 w.actual_rule.connect(win.show_actual_rule)
                 w.finished_rows.connect(win.show_finished_rows)
-                data = (pieces("双面格", "单件", 60) + pieces("防辣椒油", "单件", 30)
-                        + pieces("防辣椒油", "多件", 25))
+                data = (pieces("双面格", "单件", 60) + pieces("防辣椒油", "单件", 30, special=True)
+                        + pieces("防辣椒油", "多件", 25, special=True))
                 def query(r, rows):
                     found = [x for x in data if r.matches(x)]
                     w.erp.counts = (len({x.order for x in found}), len(found))
@@ -191,7 +204,7 @@ class Nodes(TestCase):
                     [[win.results.item(i, j).text() for j in (0,1,3)] for i in range(3)],
                     [["单件 · 双面格", "60", "60"],
                      ["多件 · 防辣椒油", "0", "0"],
-                     ["单件和多件 · 防辣椒油", "55", "55"]])
+                     ["独立批 · 防辣椒油特殊款 · 单件和多件", "55", "55"]])
                 self.assertEqual([win.results.item(i,2).text() for i in range(3)],
                                  ["90","25","已计入原规则"])
                 self.assertEqual(win.results.item(2,4).text(), "已模拟")

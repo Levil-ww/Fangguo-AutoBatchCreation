@@ -4,6 +4,80 @@ from playwright.sync_api import sync_playwright
 
 
 class VirtualRows(TestCase):
+    def test_shop_filter_restores_review_list(self):
+        source = Path("factory.js").read_text(encoding="utf8").replace(
+            "    const current=info();", "    return; const current=info();")
+        with sync_playwright() as pw:
+            browser = pw.chromium.launch(channel="msedge")
+            page = browser.new_page()
+            page.set_content("""已选0条 <div id="total"></div>
+            <div class="el-cascader"><input placeholder="选择店铺" onclick="panel.hidden=false">
+            <div id="tag"></div></div>
+            <div id="panel" hidden>
+            <div class="el-cascader-menu"><div class="el-cascader-node" aria-expanded="true">
+            <span class="el-cascader-node__label">淘宝</span></div></div>
+            <div class="el-cascader-menu"><div class="el-cascader-node">
+            <input class="el-checkbox" type="checkbox" id="choice">
+            <span class="el-cascader-node__label">黑白之恋旗舰店</span></div></div></div>
+            <button id="submitSearch">搜索</button>
+            <div class="order-review-table-wrap"><div class="vue-recycle-scroller">
+            <div class="virtual-table-row-th"></div><div id="data"></div></div></div>
+            <script>
+            document.body.onmousedown=()=>panel.hidden=true;
+            choice.onchange=()=>tag.innerHTML=choice.checked?
+                '<span class="el-tag">黑白之恋旗舰店<button class="el-tag__close" onclick="choice.click()">×</button></span>':'';
+            const cols=['序号','推送时间','订单号','条码','材质','颜色','审核状态','挂起状态'];
+            document.querySelector('.virtual-table-row-th').innerHTML=cols.map(c=>'<span class="virtual-table-row-td">'+c+'</span>').join('');
+            function paint(){
+              const rows=choice.checked?['B']:['A','B'];
+              total.innerText='全部结果('+rows.length+'条)';
+              data.innerHTML=rows.map((id,i)=>'<div class="virtual-table-row-tr">'+cols.map(c=>
+                '<span>'+(c==='序号'?i+1:id)+'</span>').join('')+'</div>').join('');
+            }
+            paint();
+            submitSearch.onclick=()=>{
+              submitSearch.className='el-button is-loading';
+              setTimeout(()=>{paint();submitSearch.className=''},80);
+            };
+            </script>""")
+            js = "(" + source + ")"
+            paths = ["淘宝/黑白之恋旗舰店"]
+            self.assertEqual(page.evaluate(js, dict(op="shops")), dict(shops=paths))
+            baseline = [dict.fromkeys(["推送时间","订单号","条码","材质","颜色","审核状态","挂起状态"], x)
+                        for x in ("A","B")]
+            self.assertEqual(page.evaluate(js, dict(op="matchShops", shops=paths, baseline=baseline)),
+                             dict(codes=["B"]))
+            self.assertFalse(page.is_checked("#choice"))
+            self.assertEqual(page.locator(".virtual-table-row-tr").count(), 2)
+            browser.close()
+
+    def test_blank_second_row_after_query(self):
+        source = Path("factory.js").read_text(encoding="utf8").replace(
+            "  async function run(){", "  async function run(){return {rows:await read()};"
+        ).replace("    const current=info();", "    return; const current=info();")
+        with sync_playwright() as pw:
+            browser = pw.chromium.launch(channel="msedge")
+            page = browser.new_page()
+            page.set_content("""<div>全部结果(10条)</div>
+            <div class="order-review-table-wrap"><div class="vue-recycle-scroller">
+            <div class="virtual-table-row-th"></div><div id="data"></div></div></div>
+            <script>
+            const cols=['序号','推送时间','订单号','条码','材质','颜色','审核状态','挂起状态','图号'];
+            document.querySelector('.virtual-table-row-th').innerHTML=cols.map(c=>'<span class="virtual-table-row-td">'+c+'</span>').join('');
+            function paint(blank){
+              document.querySelector('#data').innerHTML=Array.from({length:10},(_,i)=>
+                i===1&&blank?'<div style="height:24px"></div>':
+                '<div class="virtual-table-row-tr">'+cols.map(c=>'<span>'+(c==='图号'?'塞纳时光;80x140<br>CM裁剪有图李艳玲':i+1)+'</span>').join('')+'</div>').join('');
+            }
+            paint(true);
+            window.addEventListener('resize',()=>paint(false));
+            </script>""")
+            result = page.evaluate("("+source+")", dict(op="query"))
+            self.assertIn("rows", result)
+            self.assertEqual([int(r["序号"]) for r in result["rows"]], list(range(1,11)))
+            self.assertEqual(result["rows"][1]["图号"], "塞纳时光;80x140CM裁剪有图李艳玲")
+            browser.close()
+
     def test_search_retry_and_stale_material_list(self):
         source = Path("factory.js").read_text(encoding="utf8")
         source = source.replace("    const current=info();", "    return; const current=info();")
