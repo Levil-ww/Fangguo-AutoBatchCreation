@@ -5,6 +5,8 @@ from PySide6.QtCore import Qt, QTimer, QTime, QLockFile
 from engine import *
 from app_version import VERSION
 from overview import DayOverview
+from image_pull import update_progress
+from pull_queue import PullQueue
 from worker import Worker, select_batches
 from ui_tables import DataTable, cell, QuantityDelegate, StatusDelegate, status_colors
 from daily_plan import DailyPlan, defaults, resolve, timing, condition, GROUPS
@@ -235,6 +237,8 @@ class Window(QWidget):
         self.action = None
         self.reset_results("待执行")
         self.overview = DayOverview(self.store)
+        self.pulls = PullQueue(self)
+        self.progress_last = datetime.min
         self.batch_running = False
         self.batch_last = datetime.min
         self.overview.mode.setCurrentIndex(2)
@@ -991,9 +995,9 @@ class Window(QWidget):
         self.history()
 
     def sync_batch_list(self, manual=False):
-        if self.tabs.currentWidget() is not self.overview:
+        if not self.pulls.enabled and self.tabs.currentWidget() is not self.overview:
             return
-        if self.overview.mode.currentIndex() != 2:
+        if not self.pulls.enabled and self.overview.mode.currentIndex() != 2:
             if manual:
                 self.batch_last = datetime.min
                 self.overview.mode.setCurrentIndex(2)
@@ -1006,15 +1010,26 @@ class Window(QWidget):
             self.batch_last = datetime.min
             self.overview.batch_notice = ""
             self.overview.reload()
-        if self.batch_running or (not manual and self.batch_last.date() == now.date() and now - self.batch_last < timedelta(minutes=30)):
+        partial = not manual and self.batch_last.date() == now.date() and now - self.batch_last < timedelta(minutes=30)
+        if self.batch_running:
             return
-        if not self.browser or not factory or "已登录" not in self.webstate.text():
+        if partial and now - self.progress_last < timedelta(minutes=10):
+            return
+        if partial:
+            previous = self.store.get("latest_batch_list", {})
+            if previous.get("factory") != factory or previous.get("day") != day or not previous.get("rows"):
+                return
+        if self.pulls.enabled and factory != self.pulls.factory:
+            return
+        state = self.webstate.text()
+        check_in_background = self.pulls.enabled and "网页待确认" in state
+        if not self.browser or not factory or ("已登录" not in state and not check_in_background):
             self.overview.batch_notice = "等待订单审核页确认登录。若持续等待，请在方果 ERP 点「返回订单审核」。"
-            self.overview.reload()
+            self.overview.check_refresh()
             return
         self.batch_running = True
         self.overview.batch_sync.setEnabled(False)
-        self.overview.batch_notice = "后台同步今日批次中…"
+        self.overview.batch_notice = "检查套图进度中…" if partial else "后台同步今日批次中…"
         self.overview.reload()
 
         def finish(data):
@@ -1026,14 +1041,21 @@ class Window(QWidget):
                 self.overview.batch_notice = ""
                 self.overview.reload()
                 return
-            self.batch_last = checked
+            if not partial:
+                self.batch_last = checked
+            self.progress_last = checked
+            self.pulls.ready = False
             try:
                 if "error" in data:
                     raise ValueError(data["error"])
                 if data.get("factory") != factory or not isinstance(data.get("rows"), list):
                     raise ValueError("后台批次工厂或数据不符")
-                self.store.put("latest_batch_list", dict(data, day=day, checked=checked.strftime("%H:%M:%S"),
-                                                        started=now.isoformat(" ", timespec="microseconds")))
+                stamp = checked.strftime("%H:%M:%S")
+                snapshot = update_progress(previous, data, stamp) if partial else dict(
+                    data, day=day, checked=stamp, progress_at=stamp,
+                    started=now.isoformat(" ", timespec="microseconds"))
+                self.store.put("latest_batch_list", snapshot)
+                self.pulls.ready = True
                 self.overview.batch_notice = ""
                 self.history()
             except (ValueError, sqlite3.Error) as ex:
@@ -1511,6 +1533,8 @@ class Window(QWidget):
             event.ignore()
             self.log("等待当前操作结束后请再关闭。")
             return
+        self.pulls.timer.stop()
+        self.pulls.pool.shutdown(wait=False, cancel_futures=True)
         self.timer.stop()
         if self.browser:
             self.browser.closed = True

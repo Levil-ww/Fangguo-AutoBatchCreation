@@ -1,10 +1,11 @@
 from datetime import datetime
 from PySide6.QtCore import QTimer, Signal
 from PySide6.QtWidgets import (
-    QApplication, QButtonGroup, QComboBox, QHBoxLayout, QLabel, QLineEdit,
+    QApplication, QButtonGroup, QComboBox, QHBoxLayout, QHeaderView, QLabel, QLineEdit,
     QPushButton, QVBoxLayout, QWidget,
 )
 from ui_tables import DataTable, StatusDelegate, cell
+from image_pull import pull_label
 
 
 PAGE_SIZE = 100
@@ -26,9 +27,24 @@ def summarize(items):
 def batch_count(rows):
     pending = sum(r[3] is None for r in rows)
     if pending and pending == len(rows):
-        return f"{pending:,} 批 · 面单待同步"
-    total = sum(r[3] or 0 for r in rows)
-    return f"{len(rows):,} 批 · " + (f"已知 {total:,} 张面单" if pending else f"{total:,} 张面单")
+        return f"{pending:,} 批 · 套图待同步"
+    done = sum(r[3][0] for r in rows if r[3])
+    total = sum(r[3][1] for r in rows if r[3])
+    return f"{len(rows):,} 批 · 套图 {done:,}/{total:,}" + (f" · {pending} 批待同步" if pending else "")
+
+
+class BatchTable(DataTable):
+    """批次整表更新，只在填表结束或可用宽度变化时计算换行高度。"""
+
+    def __init__(self, headers, weights, minimums):
+        super().__init__(headers, weights, minimums)
+        self.verticalHeader().setSectionResizeMode(QHeaderView.Fixed)
+
+    def resizeEvent(self, event):
+        before = [self.columnWidth(i) for i in range(self.columnCount())]
+        super().resizeEvent(event)
+        if any(self.columnWidth(i) != width for i, width in enumerate(before)):
+            self.resizeRowsToContents()
 
 
 class DayOverview(QWidget):
@@ -59,6 +75,12 @@ class DayOverview(QWidget):
         self.batch_sync = QPushButton("立即同步批次")
         self.batch_sync.setToolTip("从方果 ERP 批次管理读取今日批次，无需 API Key")
         bar.addWidget(self.batch_sync)
+        self.pull = QPushButton("开启自动拉图")
+        bar.addWidget(self.pull)
+        self.pull_status = QLabel()
+        layout.addWidget(self.pull_status)
+        self.pull_status.hide()
+        self.pull_counts = {}
         self.sync = QPushButton("核对 ERP 已审单")
         self.sync.setToolTip("只读匹配本厂今日订单和条码，不会解除待核实锁定")
         self.sync.clicked.connect(self.sync_requested.emit)
@@ -129,16 +151,16 @@ class DayOverview(QWidget):
         for control in (self.previous, self.page_info, self.next_page):
             pages.addWidget(control)
         layout.addWidget(self.pager)
-        self.batch_table = DataTable(
-            ["合批次时间", "批次号", "审核方案", "类别", "单多件", "面单总数", "来源"],
-            (12, 14, 14, 25, 10, 11, 14), (102, 115, 110, 180, 84, 100, 120))
+        self.batch_table = BatchTable(
+            ["合批次时间", "批次号", "审核方案", "类别", "单多件", "套图/总数", "来源", "拉图进度"],
+            (10, 12, 12, 21, 8, 11, 12, 14), (95, 102, 104, 148, 72, 100, 102, 124))
         layout.addWidget(self.batch_table, 1)
         self.timer = QTimer(self)
         self.timer.timeout.connect(self.check_refresh)
 
     def showEvent(self, event):
         super().showEvent(event)
-        self.reload()
+        self.check_refresh()
         self.timer.start(4000)
 
     def hideEvent(self, event):
@@ -147,7 +169,8 @@ class DayOverview(QWidget):
 
     def data_version(self):
         db = self.store.db
-        return str(datetime.now().date()), db.total_changes, db.execute("pragma data_version").fetchone()[0]
+        return (str(datetime.now().date()), db.total_changes,
+                db.execute("pragma data_version").fetchone()[0], self.factory, self.batch_notice)
 
     def check_refresh(self):
         if self.version != self.data_version():
@@ -173,6 +196,7 @@ class DayOverview(QWidget):
         batches = self.mode.currentIndex() == 2
         self.sync.setVisible(not simulate and not batches)
         self.batch_sync.setVisible(not simulate)
+        self.pull.setVisible(batches)
         self.batch_table.setVisible(batches)
         self.search.setPlaceholderText("查批次号、审核方案、类别、单多件或来源" if batches else "查订单号、条码、商品编码、材质或批次号")
         self.copy.setText("复制筛选批次号" if batches else "复制筛选订单号")
@@ -180,6 +204,7 @@ class DayOverview(QWidget):
         self.title.setText(day + "   当天建批总览")
         if batches:
             snapshot, self.rows = self.store.batch_overview(day, self.factory)
+            self.pull_counts = self.store.get(f"pull:{day}:{self.factory or (snapshot or {}).get('factory')}", {})
             self.labels = ["今日已建批", "本机自动建批", "其他来源"]
             for i in range(6):
                 button = self.metrics.button(i)
@@ -189,10 +214,12 @@ class DayOverview(QWidget):
                     count = batch_count(part) if snapshot or part else "未同步"
                     button.setText(self.labels[i] + "\n" + count)
             hint = (f"ERP 最近同步 {snapshot['checked']}。" if snapshot else "")
-            hint += self.batch_notice or "查看期间每 30 分钟自动同步。"
+            if snapshot and snapshot.get("progress_at"):
+                hint += f"套图更新 {snapshot['progress_at']}。"
+            hint += self.batch_notice or "批次每 30 分钟同步，套图每 10 分钟检查。"
             pending = sum(r[3] is None for r in self.rows)
             if pending:
-                hint += f" {pending} 批已在本机核实，面单总数待 ERP 同步。"
+                hint += f" {pending} 批套图进度待 ERP 同步。"
             if any("category" not in x for x in (snapshot or {}).get("rows", [])):
                 hint += "旧快照缺少明细，请重新同步批次管理。"
             elif snapshot and snapshot["rows"]:
@@ -258,7 +285,8 @@ class DayOverview(QWidget):
             if items:
                 self.counter.setText(batch_count(items))
             self.fill(self.batch_table, [
-                (time, no, scheme, category, kind, qty if qty is not None else "待同步", source)
+                (time, no, scheme, category, kind, f"{qty[0]}/{qty[1]}" if qty else "待同步", source,
+                 self.pull_counts.get(no) or pull_label(scheme, qty))
                 for time, source, no, qty, scheme, category, kind in items])
         elif detail:
             factory, status, material = self.group
@@ -289,6 +317,8 @@ class DayOverview(QWidget):
             for n, values in enumerate(items):
                 for j, value in enumerate(values):
                     table.setItem(n, j, cell(str(value) if value or value == 0 else "—"))
+            if table.wordWrap():
+                table.resizeRowsToContents()
         finally:
             table.setUpdatesEnabled(True)
 

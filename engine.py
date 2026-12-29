@@ -876,7 +876,7 @@ class Store:
         for x in (snapshot or {}).get("rows", []):
             no = x["no"]
             previous = local.get(no)
-            rows[no] = (x["time"], "本机自动建批" if previous else "其他来源", no, x["qty"],
+            rows[no] = (x["time"], "本机自动建批" if previous else "其他来源", no, (x["mapped"], x["total"]) if "mapped" in x else None,
                         x.get("scheme") or (previous[4] if previous else ""),
                         x.get("category") or (previous[5] if previous else ""),
                         kind_label(x.get("kind")) or (previous[6] if previous else ""))
