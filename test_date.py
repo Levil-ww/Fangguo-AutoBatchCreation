@@ -1,11 +1,71 @@
 from unittest import TestCase
 from datetime import date
+from pathlib import Path
 from playwright.sync_api import sync_playwright
 from engine import Rule
 from erp import ERP
 
 
 class DateTest(TestCase):
+    def test_embedded_today_and_manual_range(self):
+        source = Path("factory.js").read_text(encoding="utf8")
+        with sync_playwright() as pw:
+            browser = pw.chromium.launch(channel="msedge")
+            page = browser.new_page()
+            page.route("**/*", lambda route: route.fulfill(content_type="text/html", body="""
+                <meta charset="utf-8">方果(10732) 批次管理 订单审核 已选0条
+                <div>推单日期<div class="el-date-editor">
+                <input id="start" onmousedown="setTimeout(()=>panel.hidden=false,550)" value="2026-12-23 00:00:00">
+                <input id="end" value="2026-12-29 12:00:00"></div></div>
+                <div class="el-picker-panel" id="panel" hidden>
+                <button onclick="start.value='2026-12-29 00:00:00';end.value='2026-12-29 23:59:59';panel.hidden=true">今天</button>
+                <button onclick="throw Error('无需确认')">确定</button></div>
+                """))
+            page.goto("https://fangguo.com/factory/usual/orderReview")
+            cmd = dict(op="reviewToday", day="2026-12-29", expires=page.evaluate("Date.now()+7000"))
+            result = page.evaluate("(" + source + ")", cmd)
+            self.assertEqual(result, dict(factory="10732", dateChecked=True,
+                dates=["2026-12-29 00:00:00", "2026-12-29 23:59:59"]))
+            page.fill("#start", "2026-12-23 00:00:00")
+            state = page.evaluate("(" + source + ")", dict(op="status"))
+            self.assertEqual(state["dates"][0], "2026-12-23 00:00:00")
+            # Qt 启动时网页未获焦，关联面板已挂载但不可见，另一个面板也有“今天”。
+            page.evaluate("""()=>{
+                start.blur();
+                start.onmousedown=null;
+                start.setAttribute('aria-controls','panel');
+                panel.hidden=true;
+                panel.querySelector('button').className='el-picker-panel__shortcut';
+                document.body.insertAdjacentHTML('afterbegin',
+                    '<div hidden class="el-picker-panel"><button class="el-picker-panel__shortcut">今天</button></div>');
+            }""")
+            cmd["expires"] = page.evaluate("Date.now()+7000")
+            self.assertEqual(page.evaluate("(" + source + ")", cmd), result)
+            self.assertTrue(page.is_hidden("#panel"))
+            browser.close()
+
+    def test_only_initialize_while_idle_once_per_day(self):
+        from main import Window
+        from unittest.mock import Mock
+        w = Mock(busy=False, schedule=None, bound_scope=None)
+        w.browser.review_day = None
+        w.browser.review_attempts = 0
+        def request():
+            Window.request_web(w, ({"op": "status"}, None))
+            return w.browser.request.call_args.args[0][0]
+        w.schedule = 2
+        self.assertEqual(request()["op"], "status")
+        w.schedule = None
+        w.busy = True
+        self.assertEqual(request()["op"], "status")
+        w.busy = False
+        cmd = request()
+        self.assertEqual(cmd["op"], "reviewToday")
+        w.browser.review_day = cmd["day"]
+        self.assertEqual(request()["op"], "status")
+        w.browser.review_day = "2000-01-01"
+        self.assertEqual(request()["op"], "reviewToday")
+
     def test_change(self):
         with sync_playwright() as pw:
             browser = pw.chromium.launch(channel="msedge")

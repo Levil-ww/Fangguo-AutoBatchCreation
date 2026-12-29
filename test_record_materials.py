@@ -1,6 +1,6 @@
 import json
-from dataclasses import asdict
-from datetime import datetime
+from dataclasses import asdict, replace
+from datetime import datetime, timedelta
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from unittest import TestCase
@@ -49,6 +49,88 @@ class Materials(TestCase):
 
 
 class Records(TestCase):
+    def test_startup_and_midnight_refresh_history_filter(self):
+        from main import QApplication, Window
+        from unittest.mock import patch
+
+        app = QApplication.instance() or QApplication([])
+        with TemporaryDirectory() as temp:
+            root = Path(temp)
+            db = Store(root / "jobs.db")
+            now = datetime.now()
+            for age in (7, 6, 0):
+                job = db.record(Rule(), [item(str(age), "双面格")], "模拟")
+                with db.db:
+                    db.db.execute("update history set ts=? where id=?",
+                                  (str(now - timedelta(days=age))[:19], job))
+            db.db.close()
+            win = Window(root)
+            try:
+                win.day.setCurrentIndex(0)
+                self.assertEqual(win.day.itemText(0), "全部 · 2 条")
+                self.assertEqual(win.ht.rowCount(), 2)
+                self.assertEqual(win.day.findData(str(now.date() - timedelta(days=7))), -1)
+                with patch("main.datetime") as clock:
+                    clock.now.return_value = now + timedelta(days=1)
+                    win.busy = True
+                    win.tick()
+                    self.assertEqual(win.ht.rowCount(), 2)
+                    win.busy = False
+                    win.tick()
+                    self.assertEqual(win.day.itemText(0), "全部 · 1 条")
+                    self.assertEqual(win.ht.rowCount(), 1)
+                    self.assertEqual(win.day.findData(str(now.date() - timedelta(days=6))), -1)
+            finally:
+                win.busy = False
+                win.close()
+                self.assertFalse(win.timer.isActive())
+                win.store.db.close()
+
+    def test_seven_local_dates_and_pending_locks(self):
+        db = Store(":memory:")
+        self.addCleanup(db.db.close)
+        today = datetime(2026, 12, 29).date()
+
+        def add(code, status, ts):
+            job = db.record(Rule(), [item(code, "双面格")], status)
+            with db.db:
+                db.db.execute("update history set ts=? where id=?", (ts, job))
+            return job
+
+        add("old", "演示", "2026-12-22 23:59:59")
+        add("first", "模拟", "2026-12-23 00:00:00")
+        add("last", "模拟", "2026-12-29 00:00:00")
+        pending = add("pending", "待核实", "2026-12-01 12:00:00")
+        self.assertEqual(db.prune_history(today), 1)
+        self.assertEqual(db.history_days(), [("2026-12-29", 1), ("2026-12-23", 1), ("2026-12-01", 1)])
+        self.assertEqual(db.prune_history(today), 0)
+        self.assertEqual(db.pending(), [(pending,)])
+        self.assertEqual(db.blocked(), {"pending"})
+        db.finish(pending, "")
+        self.assertEqual(db.prune_history(today + timedelta(days=1)), 2)
+        self.assertEqual(db.history_days(), [("2026-12-29", 1)])
+        self.assertFalse(db.blocked())
+
+    def test_expired_verified_lock_survives_job_reuse_and_split_order(self):
+        db = Store(":memory:")
+        self.addCleanup(db.db.close)
+        today = datetime.now().date()
+        part = replace(item("A", "双面格"), reason="成品", order_total=2)
+        job = db.record(Rule(), [part], factory="F")
+        db.finish(job, "001")
+        db.prune_history(today + timedelta(days=7))
+        self.assertFalse(db.history())
+        self.assertEqual(db.verified_parts("F")["成品"], {"A": {"A": 2}})
+        self.assertFalse(db.verified_parts("G")["成品"])
+        new = db.record(Rule(), [item("B", "双面格")])
+        db.finish(new, "")
+        self.assertEqual(db.blocked(), {"A"})
+        other = db.record(Rule(), [replace(part, reason="多件", code="C")], factory="F")
+        db.finish(other, "002")
+        db.prune_history(today + timedelta(days=7))
+        self.assertFalse(db.verified_parts("F")["成品"])
+        self.assertEqual(db.blocked(), {"A", "C"})
+
     def test_history_column(self):
         from main import QApplication, Qt, Window
         from PySide6.QtWidgets import QHeaderView
@@ -72,8 +154,9 @@ class Records(TestCase):
                     )
                     win.store.db.commit()
 
-                legacy("2020-01-01 09:00:00", ["双面格"])
-                legacy("2020-01-01 09:10:00", [""])
+                yesterday = now.date() - timedelta(days=1)
+                legacy(f"{yesterday} 09:00:00", ["双面格"])
+                legacy(f"{yesterday} 09:10:00", [""])
                 win.store.record(Rule(materials="双面格"), [item("A", "双面格")])
                 win.store.record(
                     Rule(materials="吸水皮革,双面格"),
@@ -166,7 +249,7 @@ class Records(TestCase):
                     )
                     win.store.db.execute(
                         "insert into history(ts,status,batch,details) values(?,?,?,?)",
-                        (f"2021-01-01 09:0{ts}:00", "已核实", "",
+                        (f"{datetime.now().date()} 09:0{ts}:00", "已核实", "",
                          json.dumps(data, ensure_ascii=False, default=str)),
                     )
                 win.store.db.commit()

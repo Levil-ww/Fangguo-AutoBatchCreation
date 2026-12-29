@@ -4,6 +4,34 @@ from playwright.sync_api import sync_playwright
 
 
 class VirtualRows(TestCase):
+    def test_mixed_missing_materials_skips_unfiltered_rows(self):
+        source = Path("factory.js").read_text(encoding="utf8").replace(
+            "    const current=info();", "    return; const current=info();")
+        source = source.replace("  async function read(){",
+                                "  async function read(){window.reads++; return [];")
+        source = source.replace("setTimeout(resolve,ms)", "setTimeout(resolve,0)")
+        with sync_playwright() as pw:
+            browser = pw.chromium.launch(channel="msedge")
+            page = browser.new_page()
+            page.set_content("""已选0条 全部结果(137条)
+                <button>未审核</button>
+                <label><input type="checkbox">正常单(0)</label>
+                <label><input type="checkbox">单件(52)</label>
+                <label><input type="checkbox">多件(85)</label>
+                <div class="el-cascader"><input placeholder="材质/工艺"></div>
+                <div><div class="el-cascader-menu">
+                  <div class="el-cascader-node">双面格</div>
+                </div></div>
+                <button onclick="searches++;this.className='el-button is-loading';
+                    setTimeout(()=>this.className='',0)">搜索</button>
+                <script>window.reads=window.searches=0</script>""")
+            rule = dict(reason="单件和多件", node=True, materials="镜面皮革,镜面皮革卷材,pu防水")
+            result = page.evaluate("(" + source + ")", dict(op="query", rule=rule))
+            self.assertEqual(result.get("rows"), [], result)
+            self.assertIn("材质无匹配项", result["note"])
+            self.assertEqual(page.evaluate("[searches,reads]"), [2, 0])
+            browser.close()
+
     def test_shop_filter_restores_review_list(self):
         source = Path("factory.js").read_text(encoding="utf8").replace(
             "    const current=info();", "    return; const current=info();")
