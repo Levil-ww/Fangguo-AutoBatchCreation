@@ -404,6 +404,45 @@ class VirtualRows(TestCase):
             self.assertEqual(page.inner_text(".el-select"), "500条/页")
             browser.close()
 
+    def test_single_finished_composite_status(self):
+        source = Path("factory.js").read_text(encoding="utf8")
+        source = source.replace("  async function run(){", "  async function run(){return {rows:await snapshot()};")
+        source = source.replace("    const current=info();", "    return; const current=info();")
+        with sync_playwright() as pw:
+            browser = pw.chromium.launch(channel="msedge")
+            page = browser.new_page()
+            page.set_content("""<div>全部结果(2条)</div>
+            <div class="order-review-table-wrap"><div class="vue-recycle-scroller" style="height:150px;overflow:auto">
+            <div class="virtual-table-row-th"></div><div id="data" style="height:600px"></div></div></div>
+            <script>
+            const cols=['序号','推送时间','订单号','条码','材质','颜色','审核状态','挂起状态','单多','商品类型'];
+            document.querySelector('.virtual-table-row-th').innerHTML=cols.map(c=>'<span class="virtual-table-row-td">'+c+'</span>').join('');
+            const root=document.querySelector('.vue-recycle-scroller');
+            function paint(){
+              const row=(n,status)=>'<div style="position:absolute;top:100px" class="virtual-table-row-tr">'+
+                [n,'时间','订单'+n,'16135552070'+n,window.mat,'定制','未审核',status,window.kind,window.product]
+                .map(v=>'<span>'+v+'</span>').join('')+'</div>';
+              document.querySelector('#data').innerHTML=row(1,root.scrollTop?window.after:window.initial)+
+                (root.scrollTop?row(2,window.repeat):'');
+            }
+            root.onscroll=paint;
+            </script>""")
+            for product, kind, initial, after, repeat, expected in [
+                    ("半成品","单件","成品单件","单件","单件","单件"),
+                    ("半成品","单件","成品单件","成品单件","单件","单件"),
+                    ("半成品","单件","单件成品","单件成品","单件","单件"),
+                    ("成品","单件","成品单件","成品","成品","成品"),
+                    ("成品","单件","成品单件","成品单件","成品","成品"),
+                    ("半成品","多件","成品单件","成品单件","成品单件","成品单件")]:
+                with self.subTest(product=product,initial=initial,after=after):
+                    page.evaluate("""([p,k,i,a,r])=>{window.product=p;window.kind=k;window.initial=i;
+                                  window.after=a;window.repeat=r;root.scrollTop=0;paint()}""",
+                                  [product,kind,initial,after,repeat])
+                    result = page.evaluate("(" + source + ")", dict(op="read"))
+                    self.assertIn("rows", result)
+                    self.assertEqual([r["挂起状态"] for r in result["rows"]], [expected,expected])
+            browser.close()
+
     def test_background_embedded_table(self):
         import subprocess
         import sys
