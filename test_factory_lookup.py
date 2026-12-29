@@ -68,6 +68,28 @@ class FactoryFlow(TestCase):
                          ["orders","ready","orders","prepare","ask","orders","submit","code","batch"])
         self.assertEqual(self.w.verified_codes, {"C"})
 
+    def test_manual_plan_before_selection(self):
+        def choose(payload):
+            batches, _, _ = payload
+            self.assertEqual(len(batches), 1)
+            self.events.append("plan")
+            self.w.selection = [(0, 1)]
+            self.w.reply.set()
+        self.w.review_plan.connect(choose)
+        with patch("connected.time.sleep"):
+            self.w.execute("run", [Rule(node=True, minimum=1)], 1, "", 60, "10732", choose=True)
+        self.assertLess(self.events.index("plan"), self.events.index("prepare"))
+        self.assertLess(self.events.index("ask"), self.events.index("submit"))
+        self.assertEqual(self.w.verified_codes, {"C"})
+
+    def test_cancel_plan_before_selection(self):
+        self.w.review_plan.connect(lambda _: self.w.reply.set())
+        with self.assertRaises(InterruptedError), patch("connected.time.sleep"):
+            self.w.execute("run", [Rule(node=True, minimum=1)], 1, "", 60, "10732", choose=True)
+        self.assertNotIn("prepare", self.events)
+        self.assertNotIn("submit", self.events)
+        self.assertFalse(self.w.store.blocked())
+
     def test_automatic(self):
         self.execute(2)
         self.assertNotIn("ask", self.events)
