@@ -113,13 +113,24 @@ class DailyChecks(TestCase):
                 self.assertFalse(w.browser.setUrl.called)
                 sync.call_args.args[2](dict(factory="123", rows=[dict(no="Q1",time="08:07:40",qty=85)]))
                 with patch("main.datetime", wraps=datetime) as clock:
-                    w.batch_last = self.now
-                    clock.now.return_value = self.now + timedelta(minutes=29, seconds=59)
+                    w.batch_last = w.progress_last = self.now
+                    clock.now.return_value = self.now + timedelta(minutes=9)
                     w.sync_batch_list()
                     sync.assert_called_once()
-                    clock.now.return_value = self.now + timedelta(minutes=30)
+                    clock.now.return_value = self.now + timedelta(minutes=10)
                     w.sync_batch_list()
                     self.assertEqual(sync.call_count, 2)
+                    sync.call_args.args[2](dict(factory="123", rows=[
+                        dict(no="Q1",time="08:07:40",mapped=36,total=39),
+                        dict(no="Q2",time="08:08:00",mapped=72,total=72)]))
+                    self.assertEqual(w.overview.orders, ["Q1"])
+                    self.assertEqual(w.overview.batch_table.item(0,5).text(), "36/39")
+                    clock.now.return_value = self.now + timedelta(minutes=19, seconds=59)
+                    w.sync_batch_list()
+                    self.assertEqual(sync.call_count, 2)
+                    clock.now.return_value = self.now + timedelta(minutes=30)
+                    w.sync_batch_list()
+                    self.assertEqual(sync.call_count, 3)
                 sync.call_args.args[2](dict(factory="123", rows=[dict(no="Q1",time="08:07:40",qty=85)]))
                 w.overview.search.setText("Q1")
                 w.overview.batch_sync.click()
@@ -152,10 +163,10 @@ class DailyChecks(TestCase):
         self.assertEqual(view.orders,["Q1"])
         self.assertEqual(view.batch_table.item(0,5).text(),"待同步")
         self.db.put("latest_batch_list",dict(factory="123",day=self.day,checked="10:00:00",
-                    rows=[dict(no="Q1",time="09:59:59",qty=55)]))
+                    rows=[dict(no="Q1",time="09:59:59",mapped=36,total=55)]))
         view.check_refresh()
         self.assertEqual(view.batch_table.rowCount(),1)
-        self.assertEqual(view.batch_table.item(0,5).text(),"55")
+        self.assertEqual(view.batch_table.item(0,5).text(),"36/55")
         self.assertEqual(view.batch_table.item(0,6).text(),"本机自动建批")
 
     def test_api_orders_without_barcodes(self):
@@ -179,12 +190,12 @@ class DailyChecks(TestCase):
         view.mode.setCurrentIndex(2)
         self.assertEqual(set(view.orders), {"26122930", "26122931"})
         snapshot = dict(day=self.day, factory="123", checked="23:59:59",
-                        rows=[dict(no="26122929", time="11:36:03", qty=5),
-                              dict(no="26122932", time="13:14:47", qty=41)])
+                        rows=[dict(no="26122929", time="11:36:03", mapped=5,total=5),
+                              dict(no="26122932", time="13:14:47", mapped=36,total=41)])
         self.db.put("latest_batch_list", snapshot)
         view.reload()
         self.assertEqual(view.orders, ["26122932", "26122929"])
-        self.assertIn("2 批 · 46 张面单", view.metrics.button(0).text())
+        self.assertIn("2 批 · 套图 41/46", view.metrics.button(0).text())
         self.assertIn("0 批", view.metrics.button(1).text())
         self.assertNotIn("待 ERP 同步", view.hint.text())
         self.assertEqual({r[3] for r in self.db.history(self.day)}, {"26122930", "26122931"})
@@ -210,15 +221,15 @@ class DailyChecks(TestCase):
         self.db.finish(self.db.record(Rule(), [self.b], factory="456"), "Q2", "程序建批")
         self.db.record(Rule(), [self.c], factory="123")
         self.db.put("latest_batch_list", dict(day=self.day, factory="123", checked="09:30:00",
-                    rows=[dict(no="Q1", time="08:07:40", qty=85, printed=0, scheme="UV:生产",
+                    rows=[dict(no="Q1", time="08:07:40", mapped=85,total=85, scheme="UV:生产",
                                category="防辣椒油、双面格", kind="单"), dict(no="Q2", time="08:07:36", qty=90)]))
         view = DayOverview(self.db)
         self.addCleanup(view.close)
         view.mode.setCurrentIndex(2)
-        self.assertIn("2 批 · 175 张面单", view.metrics.button(0).text())
+        self.assertIn("2 批 · 套图 85/85 · 1 批待同步", view.metrics.button(0).text())
         self.assertEqual([view.batch_table.item(0, j).text() for j in range(7)],
-                         ["08:07:40", "Q1", "UV:生产", "防辣椒油、双面格", "单件", "85", "本机自动建批"])
-        self.assertEqual(view.batch_table.item(1, 5).text(), "90")
+                         ["08:07:40", "Q1", "UV:生产", "防辣椒油、双面格", "单件", "85/85", "本机自动建批"])
+        self.assertEqual(view.batch_table.item(1, 5).text(), "待同步")
         self.assertIn("旧快照", view.hint.text())
         for term in ("双面格", "单件", "UV:生产"):
             view.search.setText(term)
@@ -246,20 +257,21 @@ class DailyChecks(TestCase):
               方果(10732) 按批次展示 按日期展示 全部结果(2条)
               <button>搜索</button>
               <div class="el-date-editor"><input value="2026-12-28 00:00:00"><input value="2026-12-28 23:59:59"></div>
-              <table><thead><tr><th>序号</th><th>合批次时间</th><th>类别</th><th>批次号</th><th>打印面单</th>
+              <table><thead><tr><th>序号</th><th>合批次时间</th><th>类别</th><th>批次号</th><th>打印面单</th><th>套图</th>
               <th>单多件</th><th>审核方案</th></tr></thead>
               <tbody><tr><td>1</td><td>2026-12-28 08:07:40</td>
               <td><span class="el-tag">防辣椒油</span><span class="el-tag">双面格</span></td>
-              <td id="no">26122804<br>Q</td><td>74/85</td><td>单</td><td>UV:生产</td></tr></tbody></table>
+              <td id="no">26122804<br>Q</td><td>99/99</td><td>74/85</td><td>单</td><td>UV:生产</td></tr></tbody></table>
               <div class="el-pagination"><div class="el-pager"><span id="pg" class="is-active">1</span></div>
               <button class="btn-next" onclick="pg.textContent='2';no.textContent='26122803Q'">下一页</button></div>""")
             args = dict(op="batchList", day="2026-12-28", expires=4102444800000)
             data = page.evaluate(source, args)
             self.assertEqual(data.get("factory"), "10732", data)
-            self.assertEqual([(r["no"], r["qty"]) for r in data["rows"]], [("26122804Q",85), ("26122803Q",85)])
+            self.assertEqual([(r["no"], r["total"]) for r in data["rows"]], [("26122804Q",85), ("26122803Q",85)])
             for r in data["rows"]:
                 self.assertEqual((r["scheme"], r["category"], r["kind"]),
                                  ("UV:生产", "防辣椒油、双面格", "单"))
+                self.assertEqual(r["mapped"],74)
                 self.assertNotIn("printed", r)
             self.assertIn("第一页", page.evaluate(source, args)["error"])
             self.assertIn("今天全天", page.evaluate(source, dict(args, day="2026-12-29"))["error"])
@@ -281,14 +293,14 @@ class DailyChecks(TestCase):
               <button class="el-picker-panel__shortcut" onclick="start.value='2026-12-28 00:00:00'">今天</button>
               <button onclick="this.className='el-button is-loading';setTimeout(()=>{this.className='';result.hidden=false},100)">搜索</button>
               <div hidden id="result">全部结果(1条)
-              <table><thead><tr><th>序号</th><th>合批次时间</th><th>批次号</th><th>打印面单</th></tr></thead>
-              <tbody><tr><td>1</td><td>2026-12-28 08:07:40</td><td>Q1</td><td>0/85</td></tr></tbody></table>
+              <table><thead><tr><th>序号</th><th>合批次时间</th><th>批次号</th><th>打印面单</th><th>套图</th></tr></thead>
+              <tbody><tr><td>1</td><td>2026-12-28 08:07:40</td><td>Q1</td><td>3/3</td><td>0/85</td></tr></tbody></table>
               </div></section>"""))
             page.goto("https://fangguo.com/factory/usual/orderReview")
             args = dict(op="batchList", auto=True, factory="10732",day="2026-12-28", expires=4102444800000)
             data = page.evaluate(source,args)
             self.assertIn("rows",data)
-            self.assertEqual(data["rows"][0]["qty"],85)
+            self.assertEqual(data["rows"][0]["total"],85)
             self.assertTrue(page.evaluate("window.allPrint"))
             self.assertIn("工厂不一致",page.evaluate(source,dict(args,factory="999"))["error"])
             browser.close()

@@ -9,6 +9,49 @@ from ui_tables import column_widths
 
 
 class TableLayout(TestCase):
+    def test_switch_overview_reuses_rows_and_batches_layout(self):
+        from datetime import date
+        from unittest.mock import Mock
+
+        app = QApplication.instance() or QApplication([])
+        with TemporaryDirectory() as root:
+            w = Window(Path(root))
+            w.setAttribute(Qt.WA_DontShowOnScreen)
+            try:
+                table = w.overview.batch_table
+                snapshot = dict(day=str(date.today()), factory="123", checked="09:30:00",
+                                rows=[dict(no=f"Q{i}", time=f"08:07:{40-i:02}", category="双面格")
+                                      for i in range(12)])
+                w.store.put("latest_batch_list", snapshot)
+                w.show()
+                w.tabs.setCurrentWidget(w.overview)
+                app.processEvents()
+                changed = Mock()
+                table.model().dataChanged.connect(changed)
+                w.tabs.setCurrentIndex(0)
+                w.tabs.setCurrentWidget(w.overview)
+                app.processEvents()
+                self.assertEqual(changed.call_count, 0)
+
+                w.tabs.setCurrentIndex(0)
+                snapshot["rows"][0]["category"] = "双面格、吸水皮革、" * 8
+                w.store.put("latest_batch_list", snapshot)
+                delegate = table.itemDelegate()
+                measure = Mock(wraps=delegate.sizeHint)
+                delegate.sizeHint = measure
+                w.tabs.setCurrentWidget(w.overview)
+                app.processEvents()
+                self.assertEqual(table.item(0, 3).text(), snapshot["rows"][0]["category"])
+                self.assertGreater(table.rowHeight(0), table.rowHeight(1))
+                self.assertLess(measure.call_count, 10 * table.rowCount() * table.columnCount())
+                narrow_height = table.rowHeight(0)
+                w.resize(1900, 825)
+                app.processEvents()
+                self.assertLess(table.rowHeight(0), narrow_height)
+            finally:
+                w.close()
+                w.store.db.close()
+
     def test_minimums_and_rounding(self):
         self.assertEqual(column_widths(500, (1, 3), (160, 100)), [160, 340])
         self.assertEqual(column_widths(200, (1, 3), (160, 100)), [160, 100])
