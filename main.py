@@ -240,6 +240,7 @@ class Window(QWidget):
         row(
             rl,
             button("早班规则…", lambda: edit_morning(self)),
+            button("独立批规则…", self.manage_splits),
             QLabel("后续规则"),
             *[
                 button(x, lambda a=x: self.edit(a), x == "新增")
@@ -471,8 +472,8 @@ class Window(QWidget):
             self.set_result(row, counts, status, detail)
 
     def show_finished_rows(self, index, entries):
-        # 防辣椒油独立批在查询完成后才确定，没有预建的表格行。
-        if index == len(self.row_ranges):
+        # 独立批在查询完成后才确定，没有预建的表格行。
+        while index >= len(self.row_ranges):
             self.row_ranges.append(range(len(self.names), len(self.names)))
         span = self.row_ranges[index]
         delta = len(entries) - len(span)
@@ -543,6 +544,119 @@ class Window(QWidget):
             self.browser.setUrl(QUrl(URL))
         elif self.browser and not self.browser.loaded:
             self.browser.reload()
+
+    def manage_splits(self):
+        if self.busy or self.schedule:
+            return QMessageBox.information(self, "建批规则", "请在本轮结束并停止调度后修改。")
+        specs = independent_rules(self.store)
+        dialog = QDialog(self)
+        dialog.setWindowTitle("独立批规则")
+        dialog.resize(980, 480)
+        layout = QVBoxLayout(dialog)
+        table = DataTable(["优先级", "状态", "规则名称", "生产材质", "店铺", "编码含任一词"],
+                          (8, 9, 19, 14, 26, 24), (75, 65, 136, 104, 170, 146))
+        def refresh(i):
+            fill(table, [(n, "启用" if s["enabled"] else "停用", s["name"], s["material"],
+                          s["shops"] or "全部店铺", s["words"] or "不限编码")
+                         for n, s in enumerate(specs, 1)])
+            if specs:
+                table.selectRow(max(0, min(i, len(specs)-1)))
+        def change(action):
+            i = table.currentRow()
+            if i < 0 and action != "新增":
+                return
+            if action in ("新增", "修改", "复制"):
+                spec = dict(name="", material="", shops="", words="", enabled=True) if action == "新增" else specs[i].copy()
+                if action == "复制":
+                    spec.update(name=spec["name"] + " 副本", enabled=False)
+                if not self.edit_split(dialog, spec, [s["name"] for j,s in enumerate(specs)
+                                                      if action != "修改" or j != i]):
+                    return
+                if action == "修改":
+                    specs[i] = spec
+                else:
+                    i = len(specs)
+                    specs.append(spec)
+            elif action == "启停":
+                specs[i]["enabled"] = not specs[i]["enabled"]
+            elif action == "删除":
+                if not confirm(dialog, "删除独立批规则", "确定删除「" + specs[i]["name"] + "」？"):
+                    return
+                specs.pop(i)
+            else:
+                j = i + (1 if action == "下移" else -1)
+                if not 0 <= j < len(specs):
+                    return
+                specs[i], specs[j] = specs[j], specs[i]
+                i = j
+            self.store.put("independent_rules", specs)
+            refresh(i)
+        row(layout, *[button(x, lambda op=x: change(op), x=="新增")
+                      for x in ("新增","修改","复制","启停","上移","下移","删除")], None)
+        table.cellDoubleClicked.connect(lambda *_: change("修改"))
+        layout.addWidget(table)
+        layout.addWidget(QLabel("仅后续生产规则参与独立分批，早班和货架成品不参与。每个条码只进入从上到下首条命中的独立批。"))
+        row(layout, "更改自动保存，复制的规则默认停用。", None, button("关闭", dialog.accept))
+        refresh(0)
+        dialog.exec()
+        dialog.deleteLater()
+
+    def edit_split(self, parent, settings, taken):
+        from uuid import uuid4
+        dialog = QDialog(parent)
+        dialog.setWindowTitle("编辑独立批规则")
+        dialog.setMinimumWidth(620)
+        form = QFormLayout(dialog)
+        title = QLineEdit(settings["name"])
+        material = combo(sorted({m for r in self.rules if r.allows_splits
+                                 for m in r.materials.split(",") if m}))
+        material.setEditable(True)
+        material.setCurrentText(settings["material"])
+        form.addRow("规则名称", title)
+        form.addRow("生产材质", material)
+        enabled = QCheckBox("启用生产独立批，单件和多件合批，最低 1 张")
+        enabled.setChecked(settings["enabled"])
+        form.addRow(enabled)
+        shops = ChoiceButton("店铺", settings["shops"])
+        shops.available = list(shops.current)
+        words = QLineEdit(settings["words"])
+        form.addRow("店铺（多选）", shops)
+        form.addRow("编码含任一词", words)
+        form.addRow(QLabel("店铺按「平台/店铺名」匹配。关键词用逗号分隔，匹配完整商品编码中的任意位置。"))
+        form.addRow(QLabel("店铺留空适用全部店铺，关键词留空适用全部编码。两项至少填一项。"))
+        note = QLabel("登录方果订单审核页，展开筛选区后可同步店铺。")
+        note.setWordWrap(True)
+        token = uuid4().hex
+        def fetch():
+            sync.setEnabled(False)
+            note.setText("正在读取方果店铺…")
+            self.worker.queue.put(("shops", token))
+        def receive(key, result):
+            if key != token:
+                return
+            sync.setEnabled(True)
+            shops.available = result.get("shops", shops.available)
+            note.setText(result.get("error") or f"已读取 {len(shops.available)} 家店铺，请在上方选择。")
+        def save():
+            name, mat = title.text().strip(), material.currentText().strip()
+            values = clean(words.text())
+            if not name or name in taken or not mat or clean(mat) != mat or "," in mat:
+                note.setText("请填写不重复的规则名称，并选择一种生产材质。")
+                return
+            if not (shops.current or values) or any(not all(path.partition("/")) for path in shops.current):
+                note.setText("请填写平台/店铺名或至少一个编码关键词。")
+                return
+            settings.update(name=name, material=mat, enabled=enabled.isChecked(), shops=shops.value(), words=values)
+            dialog.accept()
+        sync = button("同步方果店铺", fetch)
+        form.addRow(sync, note)
+        form.addRow(button("保存规则", save, True))
+        self.worker.options_ready.connect(receive)
+        try:
+            return dialog.exec()
+        finally:
+            self.worker.options_ready.disconnect(receive)
+            dialog.deleteLater()
 
     def request_web(self, packet):
         if self.browser is None:
@@ -1063,6 +1177,8 @@ class Window(QWidget):
             action = shift_action(datetime.now())
         self.action = action
         rules = node_rules or (resolve({"group": 0}, self.rules, self.morning) if action == "morning" else production_rules(self.rules))
+        specs = [] if action == "morning" else independent_rules(self.store)
+        rules = [replace(r, splits=specs if r.allows_splits else []) for r in rules]
         mode, key, factory = boot or (self.mode.currentIndex(), self.key.text().strip(), None)
         if not mode and action == "run" and not self.schedule and boot is None and not self.manual_quantity.isChecked():
             extra_preview = True

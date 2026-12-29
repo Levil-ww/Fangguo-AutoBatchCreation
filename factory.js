@@ -135,7 +135,7 @@ function fangguoPage(cmd) {
   }
   const list=()=>one(all(".order-review-table-wrap .vue-recycle-scroller"),"订单列表未就绪");
   const heads=e=>all(".virtual-table-row-th .virtual-table-row-td",e).map(text);
-  const columns=["序号","推送时间","订单号","条码","材质","颜色","型号","商品编码","单多","总件数","审核状态","挂起状态","商品类型","生产数量","实际生产张数","承诺发货时间","最晚发货时间","发货截止时间","发货状态"];
+  const columns=["序号","推送时间","订单号","条码","材质","颜色","型号","图号","商品编码","单多","总件数","审核状态","挂起状态","商品类型","生产数量","实际生产张数","承诺发货时间","最晚发货时间","发货截止时间","发货状态"];
   function currentBarcode(el){
     const index=heads(list()).indexOf("条码");
     return el.isConnected ? text(el.children[index]).replace(/\s/g,"") : "";
@@ -145,9 +145,11 @@ function fangguoPage(cmd) {
     for(const k of ["序号","推送时间","订单号","条码","材质","颜色","审核状态","挂起状态"])if(!h.includes(k))fail("缺少列："+k);
     return all(".virtual-table-row-tr",root).filter(r=>r.getBoundingClientRect().bottom>0).map(el=>{
       const d={};
-      h.forEach((k,i)=>{if(columns.includes(k))d[k]=text(el.children[i]).replace(/\s/g,"")});
-      const shopIndex=h.findIndex(k=>["店铺名称","店铺名","店铺"].includes(k));
-      if(shopIndex>=0)d.店铺名称=text(el.children[shopIndex]).trim();
+      h.forEach((k,i)=>{
+        if(!columns.includes(k))return;
+        const value=text(el.children[i]);
+        d[k]=k==="图号"?value.replace(/[\r\n]/g,""):value.replace(/\s/g,"");
+      });
       if(["多件成品","成品多件"].includes(d.挂起状态) && ["多","多件"].includes(d.单多)){
         if(d.商品类型==="成品")d.挂起状态="成品";
         if(d.商品类型==="半成品" && d.单多==="多件")d.挂起状态="多件";
@@ -187,12 +189,12 @@ function fangguoPage(cmd) {
       return await snapshot();
     }
   }
-  async function snapshot(visit){
+  async function snapshot(visit, redrawn=false){
     guard();
     const n=total();
     if(n===0)return [];
     if(n<0)fail("结果总数不可读");
-    const root=list(),map=new Map();
+    const root=list(),map=new Map(),incomplete=new Map();
     root.scrollTop=0;
     try{
       const collect=async()=>{
@@ -200,9 +202,12 @@ function fangguoPage(cmd) {
         for(const {d,el} of visibleRows()){
           const k=Number(d.序号);
           if(!Number.isInteger(k)||k<1||k>n)continue;
-          if(!d.条码||!d.订单号)continue;
-          if(cmd.rule && (!d.审核状态 || !d.挂起状态))continue;
-          if(cmd.rule?.materials&&!d.材质 || cmd.rule?.colors&&!d.颜色)continue;
+          const required=["条码","订单号"];
+          if(cmd.rule)required.push("审核状态","挂起状态");
+          if(cmd.rule?.materials)required.push("材质");
+          if(cmd.rule?.colors)required.push("颜色");
+          const absent=required.filter(field=>!d[field]);
+          if(absent.length){incomplete.set(k,absent.join("、"));continue}
           const previous=map.get(k);
           if(previous){
             const changes=columns.filter(key=>previous[key]!==d[key]);
@@ -259,7 +264,20 @@ function fangguoPage(cmd) {
           if(map.size===n)break;
         }
       }
-      if(map.size!==n)fail("共 "+n+" 条，缺少序号 "+missing().slice(0,8).join("、")+"，已补读仍不完整，未参与建批");
+      if(map.size!==n){
+        // 仅查询时通知虚拟列表重新布局。丢弃旧快照，避免拼接两次读取的订单。
+        if(!visit && !redrawn && (!cmd.expires || Date.now()<cmd.expires-5000)){
+          guard();
+          root.scrollTop=0;
+          window.dispatchEvent(new Event("resize"));
+          await sleep(450);
+          guard();
+          if(total()!==n)fail("查询结果已变化：总条数 "+n+" → "+total());
+          return await snapshot(null,true);
+        }
+        const gaps=missing().slice(0,8).map(k=>k+(incomplete.has(k)?"（缺"+incomplete.get(k)+"）":"（网页未显示有效行）"));
+        fail("共 "+n+" 条，缺少序号 "+gaps.join("、")+"，已补读仍不完整，未参与建批");
+      }
       if(new Set([...map.values()].map(d=>d.条码)).size!==n)fail("订单列表发生变化，条码重复");
     }finally{root.scrollTop=0}
     guard();
@@ -288,6 +306,79 @@ function fangguoPage(cmd) {
       }
     }
     fail("仍有勾选，请手动取消后再继续");
+  }
+  async function shops(){
+    if(selected()!==0)fail("请先取消页面上的订单勾选");
+    const box=one(all(".el-cascader").filter(e=>e.querySelector('input[placeholder="选择店铺"]') ||
+      e.dataset.fgShop),"请展开筛选区，确认「选择店铺」可见");
+    box.dataset.fgShop="1";
+    const tags=()=>all(".el-tag",box);
+    const input=box.querySelector(".el-cascader__search-input")||box.querySelector("input");
+    if(tags().length||input?.value)fail("请先清空方果的店铺筛选，再核对独立批");
+    const menus=()=>all(".el-cascader-menu");
+    const nodes=i=>all(".el-cascader-node",menus()[i]||document.createElement("div"));
+    const name=e=>text(e.querySelector(".el-cascader-node__label")||e);
+    const close=()=>{
+      input?.dispatchEvent(new KeyboardEvent("keydown",{key:"Escape",code:"Escape",bubbles:true}));
+      input?.blur();
+      document.body.dispatchEvent(new MouseEvent("mousedown",{bubbles:true}));
+      document.body.dispatchEvent(new MouseEvent("mouseup",{bubbles:true}));
+    };
+    const listing=cmd.op==="shops", paths=[], wanted=new Set(cmd.shops);
+    let changed=false, searched=false;
+    try{
+      if(menus().length)fail("请先关闭其他下拉菜单");
+      click(input||box);
+      await wait(()=>nodes(0).length,"店铺列表未展开");
+      const platforms=nodes(0).map(name);
+      for(const platform of platforms){
+        if(!listing && ![...wanted].some(p=>p.startsWith(platform+"/")))continue;
+        const parent=one(nodes(0).filter(e=>name(e)===platform),"店铺平台不明确");
+        parent.dispatchEvent(new MouseEvent("mouseenter"));
+        click(parent.querySelector(".el-cascader-node__label")||parent);
+        await wait(()=>nodes(1).length && (parent.classList.contains("in-active-path") ||
+          parent.getAttribute("aria-expanded")==="true" || parent.classList.contains("is-active")),
+          "未确认店铺平台 "+platform);
+        await sleep(250);
+        for(const child of nodes(1)){
+          const path=platform+"/"+name(child);
+          paths.push(path);
+          if(listing||!wanted.has(path))continue;
+          const check=child.querySelector(".el-checkbox");
+          if(!check||check.classList.contains("is-disabled"))fail("无法选择店铺 "+path);
+          changed=true;
+          click(check);
+          await wait(()=>check.checked||check.classList.contains("is-checked")||check.querySelector("input")?.checked,
+                     "店铺未选中 "+path);
+          wanted.delete(path);
+        }
+      }
+      if(listing)return {shops:[...new Set(paths)]};
+      if(wanted.size||!changed||!tags().length)fail("店铺筛选未确认，请同步店铺后重试 "+[...wanted].join("、"));
+      close();
+      searched=true;
+      await search();
+      const filtered=await read();
+      const original=new Map(cmd.baseline.map(d=>[d.条码,d.订单号]));
+      if(filtered.some(d=>original.get(d.条码)!==d.订单号))fail("订单列表发生变化：店铺结果与原订单不符");
+      return {codes:filtered.map(d=>d.条码)};
+    }finally{
+      close();
+      if(changed){
+        await sleep(200);
+        await clear(box);
+        if(tags().length)fail("店铺筛选未清空，请人工核对");
+      }
+      if(searched){
+        await search();
+        const restored=await read();
+        const byCode=new Map(restored.map(d=>[d.条码,d]));
+        if(restored.length!==cmd.baseline.length||cmd.baseline.some(d=>{
+          const current=byCode.get(d.条码);
+          return !current||columns.some(k=>k!=="序号"&&current[k]!==d[k]);
+        }))fail("订单列表发生变化：恢复店铺筛选后明细不一致");
+      }
+    }
   }
   async function query(){
     if(selected()!==0)fail("请先取消页面上的订单勾选");
@@ -599,6 +690,7 @@ function fangguoPage(cmd) {
   async function run(){
     if(cmd.op==="batchList")return batchList();
     guard();
+    if(cmd.op==="shops"||cmd.op==="matchShops")return shops();
     if(cmd.op==="query"||cmd.op==="options"){
       const result=await query();
       guard();

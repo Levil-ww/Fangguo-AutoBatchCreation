@@ -19,6 +19,26 @@ def finished_group(material, separate=False):
     return next((group for group in FINISHED_GROUPS if material in group), (material,))
 
 
+DEFAULT_OIL_SHOPS = "淘宝/黑白之恋旗舰店"
+DEFAULT_OIL_WORDS = "弧形,大弧形,小弧形,扇形"
+
+
+def independent_rules(store=None):
+    """旧版单条配置只作首次默认值。空列表表示用户已删除全部规则。"""
+    saved = store.get("independent_rules", None) if store else None
+    if saved is not None:
+        return saved
+    old = store.get("oil_split", {}) if store else {}
+    shops = old.get("shops", DEFAULT_OIL_SHOPS)
+    return [dict(name="防辣椒油特殊款", material="防辣椒油", enabled=bool(shops),
+                 shops=shops or DEFAULT_OIL_SHOPS, words=old.get("words") or DEFAULT_OIL_WORDS)]
+
+
+def matches_split(spec, material, code):
+    return (spec["material"] == material and
+            (not spec["words"] or any(word in code for word in spec["words"].split(",") if word)))
+
+
 @dataclass
 class Rule:
     reason: str = "单件"
@@ -34,6 +54,24 @@ class Rule:
     finished_kind: str = ""
 
     batch_materials: str = ""
+    oil_shops: str = DEFAULT_OIL_SHOPS
+    oil_words: str = DEFAULT_OIL_WORDS
+    independent_oil: bool = False  # 兼容旧版保存的普通规则
+    splits: list | None = None
+    split_name: str = ""
+    review_materials: str = ""
+
+    @property
+    def allows_splits(self):
+        return not self.morning and self.reason != "成品"
+
+    @property
+    def active_splits(self):
+        if not self.allows_splits:
+            return []
+        if self.splits is None:
+            return [dict(independent_rules()[0], shops=self.oil_shops, words=self.oil_words)] if self.oil_shops else []
+        return [spec for spec in self.splits if spec["enabled"]]
 
     @property
     def grouped_finished(self):
@@ -41,6 +79,8 @@ class Rule:
 
     @property
     def label(self):
+        if self.split_name:
+            return f"独立批 · {self.split_name} · {self.reason}"
         if self.grouped_finished:
             return "成品 · " + (self.batch_materials or "按材质分组")
         if (self.morning or self.node) and self.reason == "成品":
@@ -75,7 +115,12 @@ class Rule:
         reason = self.reason
         if reason == MIXED_KIND and len({x.reason for x in items}) == 1:
             reason = items[0].reason
-        return replace(self, reason=reason, materials=",".join(names)) if names else self
+        if not names:
+            return self
+        review = self.review_materials
+        if not review and any(spec["material"] in self.materials.split(",") for spec in self.active_splits):
+            review = self.materials
+        return replace(self, reason=reason, materials=",".join(names), review_materials=review)
 
     def matches(self, x):
         if (self.morning or self.node) and self.reason == "成品":
@@ -104,7 +149,7 @@ class Item:
     order_total: int | None = None
     partial: bool = False  # 只差本筛选可见条码，状态与接口核验已通过
     product_code: str = ""
-    shop_name: str = ""
+    split_name: str = ""
 
 
 def cross_rule_orders(results):
@@ -151,7 +196,20 @@ def held_model(x, now):
 MIXED_KIND = "单件和多件"
 PRODUCTION_KINDS = ("单件", "多件")
 OIL = "防辣椒油"
-OIL_ALONE = 51
+
+
+def morning_oil_holds(items):
+    """早班生产多件按整单暂缓，不依赖店铺筛选或独立批开关。"""
+    holds = {}
+    for x in items:
+        if x.reason != "多件" or x.material != OIL:
+            continue
+        if any(word in x.product_code or word in x.model for word in ("弧形", "扇形")):
+            holds[x.order] = "早班多件含弧形或扇形防辣椒油，同单生产条码暂缓"
+        elif not x.product_code:
+            holds.setdefault(x.order, "早班多件防辣椒油编码不全，无法确认形状，同单生产条码暂缓")
+    return holds
+
 
 
 def reason_set(reason):
@@ -395,39 +453,35 @@ def batch_key(index, rule, item, separate=False):
     return (index, finished_group(item.material, separate)) if rule.grouped_finished else index
 
 
-def oil_rule(r):
-    """单独成批用的合成规则：没有对应查询行，分批时追加到结果表。"""
-    return r.node and r.reason == MIXED_KIND and r.materials == OIL
-
-
-def split_oil(pools, rules):
-    """节点规则里防辣椒油和双面格同池时，单件、多件合计超过 50 张就单独成批，
-    同批可含单件和多件；不超过 50 张仍随原规则混批。
-    单独成批用合成规则，追加到 rules 末尾，调用方继续按批次索引取规则。"""
-    moved = []
-    taken = []
-    base = None
+def split_independent(pools, rules):
+    """按已核对的独立批名称分流，手选数量后的第二次计划复用原规则索引。"""
+    indices = {r.split_name: i for i, r in enumerate(rules) if r.split_name}
     for key in list(pools):
-        n = key[0] if isinstance(key, tuple) else key
-        r = rules[n]
-        names = [m for m in r.materials.split(",") if m]
-        if not r.node or r.morning or r.reason == "成品" or OIL not in names:
+        if isinstance(key, tuple):
             continue
-        groups = [g for g in pools[key] if all(x.material == OIL for x in g)]
-        if groups:
-            moved.append((key, groups))
-            taken.extend(groups)
-            base = base or r
-    if sum(count(g) for g in taken) < OIL_ALONE:
-        return
-    index = next((i for i, r in enumerate(rules) if oil_rule(r)), None)
-    if index is None:
-        rules.append(replace(base, reason=MIXED_KIND, materials=OIL, colors="", minimum=1))
-        index = len(rules) - 1
-    for key, groups in moved:
-        keep = {id(g) for g in groups}
-        pools[key] = [g for g in pools[key] if id(g) not in keep]
-        pools[index].extend(groups)
+        rule = rules[key]
+        specs = {s["name"]: s for s in rule.active_splits}
+        if rule.split_name or not specs:
+            continue
+        keep = []
+        for group in pools[key]:
+            parts = defaultdict(list)
+            for x in group:
+                spec = specs.get(x.split_name)
+                if spec and matches_split(spec, x.material, x.product_code):
+                    parts[x.split_name].append(x)
+                else:
+                    parts[""].append(x)
+            if "" in parts:
+                keep.append(parts.pop(""))
+            for name, part in parts.items():
+                if name not in indices:
+                    indices[name] = len(rules)
+                    rules.append(replace(rule, reason=MIXED_KIND, materials=specs[name]["material"],
+                                         colors="", minimum=1, node=True, split_name=name,
+                                         review_materials=rule.review_materials or rule.materials))
+                pools[indices[name]].append(part)
+        pools[key] = keep
 
 
 def plan(items, rules, now, urgent=60, blocked=(), period=None, limits=None, merged=(), separate=None):
@@ -447,8 +501,12 @@ def plan(items, rules, now, urgent=60, blocked=(), period=None, limits=None, mer
         separate = full_finished_mix(seen.values())
     pools = defaultdict(list)
     skipped = sorted(conflicts)
-    for (key, _), g in groups.items():
+    holds = morning_oil_holds(seen.values()) if any(r.morning for r in rules) else {}
+    for (key, finished), g in groups.items():
         if key in conflicts:
+            continue
+        if not finished and key in holds:
+            skipped.append(key)
             continue
         if any(
             (not x.ok and not (x.partial and x.order in merged))
@@ -483,7 +541,7 @@ def plan(items, rules, now, urgent=60, blocked=(), period=None, limits=None, mer
                     continue
                 pools[keys.pop()].append(part)
 
-    split_oil(pools, rules)
+    split_independent(pools, rules)
 
     def priority(g):
         due = min((x.deadline for x in g if x.deadline), default=datetime.max)
@@ -566,7 +624,7 @@ class Store:
             material text, reason text, seen_at text, note text,
             primary key(day,factory,simulated,code));
         create table if not exists daily_products(
-            day text, factory text, code text, order_no text, product_code text, shop_name text,
+            day text, factory text, code text, order_no text, product_code text,
             primary key(day,factory,code,order_no));
         create table if not exists erp_audited(
             day text, factory text, code text, order_no text, batch text, checked text,
@@ -655,12 +713,11 @@ class Store:
             return ""
         with self.db:
             self.db.executemany(
-                """insert into daily_products values(?,?,?,?,?,?)
+                """insert into daily_products(day,factory,code,order_no,product_code) values(?,?,?,?,?)
                    on conflict(day,factory,code,order_no) do update set
-                   product_code=coalesce(nullif(excluded.product_code,''),product_code),
-                   shop_name=coalesce(nullif(excluded.shop_name,''),shop_name)""",
-                ((str(now.date()), factory or "", x.code, x.order, x.product_code, x.shop_name)
-                 for x in items if x.code and (x.product_code or x.shop_name)))
+                   product_code=excluded.product_code""",
+                ((str(now.date()), factory or "", x.code, x.order, x.product_code)
+                 for x in items if x.code and x.product_code))
             self.db.executemany(
                 "insert or replace into daily_seen values(?,?,?,?,?,?,?,?,?)",
                 ((str(now.date()), factory or "", int(simulated), x.code, x.order,
@@ -714,8 +771,8 @@ class Store:
     def overview(self, day, simulated):
         """按本机记录日、工厂和条码归并。历史核实结果优先于重复查询。"""
         data, sources = {}, {}
-        products = {(f, c, o): (p, s) for f, c, o, p, s in self.db.execute(
-            "select factory,code,order_no,product_code,shop_name from daily_products where day=?", (day,))}
+        products = {(f, c, o): p for f, c, o, p in self.db.execute(
+            "select factory,code,order_no,product_code from daily_products where day=?", (day,))}
         for factory, code, order, material, reason, time, note in self.db.execute(
                 "select factory,code,order_no,material,reason,seen_at,note from daily_seen "
                 "where day=? and simulated=?", (day, int(simulated))):
@@ -733,8 +790,7 @@ class Store:
                     continue
                 sources[key] = record.get("verified_by", "")
                 identity = factory, x["code"], x["order"]
-                product, shop = products.get(identity, ("", ""))
-                products[identity] = (x.get("product_code") or product, x.get("shop_name") or shop)
+                products[identity] = x.get("product_code") or products.get(identity, "")
                 data[key] = (ts[11:19], "已模拟" if simulated else status,
                              x["order"], x["code"], x.get("material", ""), x.get("reason", ""),
                              factory, no or ("请到建批记录核实" if status == "待核实" else "模拟未提交"))
@@ -753,7 +809,7 @@ class Store:
             entry = data[key]
             if source and entry[1] == "已核实":
                 data[key] = (*entry[:7], f"{entry[7]} · {source}")
-        return [(*r, *products.get((r[6], r[3], r[2]), ("", "")))
+        return [(*r, products.get((r[6], r[3], r[2]), ""))
                 for r in sorted(data.values(), reverse=True)]
 
     def history_days(self):

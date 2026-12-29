@@ -18,6 +18,14 @@ def model_from_row(row):
     return parts[2].strip() if len(parts) == 4 and parts[1] in ("定制", "标准") else ""
 
 
+def product_code_from_row(row):
+    code = (row.get("商品编码") or "").strip()
+    if code not in ("", "-", "—"):
+        return code
+    parts = [(row.get(key) or "").strip() for key in ("材质", "颜色", "型号", "图号")]
+    return "-".join(parts) if all(p not in ("", "-", "—") for p in parts) else ""
+
+
 def parse(rows, reason, api_rows=None, partners=None, batched=None):
     result = []
     seen = {}
@@ -41,7 +49,7 @@ def parse(rows, reason, api_rows=None, partners=None, batched=None):
             if field in d and d[field] != expected:
                 issues.append(f"{field}为「{d[field] or '空'}」，预期「{expected}」")
         for field, value in d.items():
-            if field == "店铺名称":
+            if field == "图号":
                 continue
             match = re.search(BAD, value)
             if match:
@@ -94,8 +102,7 @@ def parse(rows, reason, api_rows=None, partners=None, batched=None):
                 "，".join(issues),
                 int(d["总件数"]) if d.get("总件数") else None,
                 partial,
-                product_code=d.get("商品编码", "").strip(),
-                shop_name=d.get("店铺名称", "").strip(),
+                product_code=product_code_from_row(d),
             )
         )
     if api_rows is not None:

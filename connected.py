@@ -1,8 +1,8 @@
 import time, queue
-from dataclasses import asdict, fields
+from dataclasses import asdict, fields, replace
 from datetime import datetime
-from order_rows import parse, gaps, incomplete_orders
-from engine import Rule, MIXED_KIND
+from order_rows import parse, gaps, incomplete_orders, product_code_from_row
+from engine import Rule, MIXED_KIND, matches_split
 import api
 import factory_lookup
 
@@ -54,7 +54,8 @@ def check_batch(batch, fresh):
     labels = dict(order="订单号", reason="挂起原因", material="材质", color="颜色",
                   qty="张数", pushed="推送时间", deadline="发货截止时间", ok="核验状态",
                   kind="单多", model="型号", exclusion="排除原因",
-                  order_total="总件数", partial="整单齐套状态")
+                  order_total="总件数", partial="整单齐套状态", product_code="商品编码",
+                  split_name="独立批规则")
     details = []
     if missing:
         details.append(f"缺少 {len(missing)} 个计划条码：" + "、".join(sorted(missing)[:5]))
@@ -254,7 +255,11 @@ class ConnectedERP:
         batched = {order: len(part) for order, part in
                    getattr(self, "verified_parts", {}).get("成品", {}).items()}
         partners = self.partners(r, data, batched, preview)
-        if not preview and len(self.partner_cache) != before:
+        def candidates():
+            return any(spec["shops"] and matches_split(spec, d.get("材质"), product_code_from_row(d))
+                       for spec in r.active_splits for d in data)
+
+        if len(self.partner_cache) != before and (not preview or candidates()):
             self.check()
             reply = self.call("query", rule=asdict(r))
             self.check()
@@ -283,6 +288,31 @@ class ConnectedERP:
             items = parse(data, r.reason, partners=partners, batched=batched)
             self.counts = (len({x.order for x in items}), len(items))
             self.report(f"复查命中 {self.counts[0]} 单 / {self.counts[1]} 码")
+        if r.active_splits:
+            # 只复用本次查询内相同店铺范围的结果。复查必须重新筛选。
+            shop_codes = {}
+            for spec in r.active_splits:
+                targets = [i for i, x in enumerate(items) if not x.split_name
+                           and matches_split(spec, x.material, x.product_code)]
+                if not targets:
+                    continue
+                shops = spec["shops"]
+                if shops and shops not in shop_codes:
+                    self.check()
+                    answer = self.call("matchShops", shops=shops.split(","), baseline=reply["rows"])
+                    shop_codes[shops] = set(answer["codes"])
+                hits = 0
+                for i in targets:
+                    if not shops or items[i].code in shop_codes[shops]:
+                        items[i] = replace(items[i], split_name=spec["name"])
+                        hits += 1
+                self.report(f"独立批 · {spec['name']} · 命中 {hits} 张")
+            required = {spec["material"] for spec in r.active_splits if spec["words"]}
+            items = [replace(x, ok=False, partial=False, exclusion="商品编码缺失，无法判断独立批")
+                     if x.material in required and not x.product_code else x for x in items]
+        missing_codes = sum(not x.product_code for x in items)
+        if missing_codes:
+            self.report(f"{missing_codes} 张未读到商品编码，且材质、颜色、型号、图号未齐，明细显示 —")
         self.gaps = gaps(data, partners, finished=r.reason == "成品", batched=batched)
         self.partial = len(self.gaps)
         matched = set() if r.reason == "成品" else (
@@ -301,7 +331,9 @@ class ConnectedERP:
     def prepare(self, r, b, api_rows):
         self.prepared = None
         try:
-            fresh = self.query(r, api_rows)
+            # 同一单的普通款和特殊款分流后，复查仍用原材质范围核齐整单。
+            review = replace(r, materials=r.review_materials) if r.review_materials else r
+            fresh = self.query(review, api_rows)
         except ValueError as ex:
             if str(ex).startswith(("搜索未响应","搜索结果未加载","材质筛选未清空","材质选项与订单明细不一致")):
                 raise FilterError(f"筛选复查失败 · {ex}") from ex

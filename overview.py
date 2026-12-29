@@ -104,8 +104,8 @@ class DayOverview(QWidget):
         self.summary.cellClicked.connect(self.click_summary)
         layout.addWidget(self.summary, 1)
         self.table = DataTable(
-            ["订单号", "条码", "商品编码", "店铺名称", "挂起原因", "批次号 / 说明", "记录时间"],
-            (18, 12, 26, 16, 8, 12, 8), (175, 120, 210, 156, 88, 144, 90), compact=True)
+            ["订单号", "条码", "商品编码", "挂起原因", "批次号 / 说明", "记录时间"],
+            (18, 12, 42, 8, 12, 8), (175, 120, 290, 88, 144, 90), compact=True)
         layout.addWidget(self.table, 1)
         self.pager = QWidget()
         pages = QHBoxLayout(self.pager)
@@ -164,7 +164,7 @@ class DayOverview(QWidget):
         self.sync.setVisible(not simulate and not batches)
         self.batch_sync.setVisible(not simulate)
         self.batch_table.setVisible(batches)
-        self.search.setPlaceholderText("查批次号或来源" if batches else "查订单号、条码、商品编码、店铺名称、材质或批次号")
+        self.search.setPlaceholderText("查批次号或来源" if batches else "查订单号、条码、商品编码、材质或批次号")
         self.copy.setText("复制筛选批次号" if batches else "复制筛选订单号")
         self.feedback.setVisible(not simulate and bool(self.feedback.text()))
         self.title.setText(day + "   当天建批总览")
@@ -248,7 +248,7 @@ class DayOverview(QWidget):
             self.page_info.setText(f"第 {self.page + 1} / {last + 1} 页")
             self.pager.setVisible(last > 0)
             start = self.page * PAGE_SIZE
-            self.fill(self.table, [(r[2], r[3], r[8], r[9], r[5], r[7], r[0])
+            self.fill(self.table, [(r[2], r[3], r[8], r[5], r[7], r[0])
                                    for r in items[start:start + PAGE_SIZE]])
         else:
             groups = summarize(items)

@@ -134,7 +134,7 @@ def production_detail(found, selected, moved, waiting, blocked, merged, now, man
         if x.code in selected:
             continue
         if x.code in moved:
-            reason = "已转防辣椒油独立批"
+            reason = "已转独立批"
         elif x.code in blocked:
             reason = "已处理或锁定"
         elif x.order in gaps:
@@ -281,6 +281,15 @@ class Worker(QThread):
                 continue
             if args is None:
                 break
+            if args[0] == "shops":
+                try:
+                    self.erp.login()
+                    data = self.erp.call("shops")
+                    self.erp.ensure_scope()
+                except Exception as ex:
+                    data = {"error": str(ex)[:140]}
+                self.options_ready.emit(args[1], data)
+                continue
             if args[0] == "options":
                 _, token, reason, materials = args
                 try:
@@ -523,6 +532,14 @@ class Worker(QThread):
                 phase = {j:v for j,v in results.items() if j >= phase_start}
                 previous = {j:v for j,v in results.items() if j < phase_start}
                 conflicts.update(reconcile_barcodes(phase, sources, requery, log, previous, conflicts))
+                if action == "morning":
+                    holds = morning_oil_holds(x for found in phase.values() for x in found)
+                    for order, reason in holds.items():
+                        log(f"订单 {order} · {reason}")
+                    for j, found in phase.items():
+                        phase[j] = [replace(x, ok=False, partial=False, exclusion=holds[x.order])
+                                    if x.order in holds and x.reason != "成品" and (x.ok or x.partial)
+                                    else x for x in found]
                 results.update(phase)
                 current = [x for found in phase.values() for x in found]
                 self.store.remember_query(now, self.factory_id, not mode, current,
@@ -545,7 +562,7 @@ class Worker(QThread):
                         log(f"任务检测跳过 {rule.label} · {ex}")
                 reconcile_barcodes(probe, sources, requery, log)
                 candidates = [x for found in probe.values() for x in found]
-                ready, _, _ = plan(candidates, rules, now, urgent, blocked, period)
+                ready, _, _ = plan(candidates, rules.copy(), now, urgent, blocked, period)
                 total = len({x.order for _, batch in ready for x in batch})
                 if datetime.now() >= self.deadline:
                     self.waiting_morning = True
@@ -559,10 +576,13 @@ class Worker(QThread):
                 if action == "morning" and not mode:
                     self.simulated.clear()
                 log(f"任务达到 {total} 单，重新核对并分批")
-            for i, r in enumerate(rules):
+            # 只有生产全部排在成品前时才提前执行生产。交错排序须先统一核单，按列表顺序执行一次。
+            boundary = next((i for i, r in enumerate(sources) if r.finished_kind), len(sources))
+            staged = action == "morning" and mode and boundary > 0 and all(r.finished_kind for r in sources[boundary:])
+            for i, r in enumerate(sources):
                 if self.deadline and datetime.now() >= self.deadline:
                     raise MorningEnded
-                if action == "morning" and mode and r.finished_kind and i and not rules[i-1].finished_kind:
+                if staged and i == boundary:
                     items = reconcile_phase()
                     phase_start = i
                     production, _, excluded_orders = plan(
@@ -779,7 +799,7 @@ class Worker(QThread):
     def show_batch_plan(self, batches, rules, results, now=None, blocked=(), merged=(),
                         waiting=(), manual=False, checks=None):
         self.batch_rows = {}
-        moved = {x.code for j, batch in batches if oil_rule(rules[j]) for x in batch}
+        moved = {x.code for j, batch in batches if rules[j].split_name for x in batch}
         waiting_codes = {x.code for x in waiting}
         for i, rule in enumerate(rules):
             if rule.grouped_finished:
@@ -789,14 +809,16 @@ class Worker(QThread):
             if not found and not parts:
                 continue
             planned = sum(map(count, parts))
-            if oil_rule(rule):
-                note = f"防辣椒油独立计划 {planned} 张"
+            if rule.split_name:
+                note = f"独立批 · {rule.split_name} · {rule.materials} · 计划 {planned} 张"
                 self.message.emit(note)
             elif rule.morning:
+                held = sum(x.qty for x in found if x.exclusion.startswith("早班多件"))
+                extra = f" · 防辣椒油形状限制，关联暂缓 {held} 张" if held else ""
                 if not parts:
-                    self.result.emit(i, (0,0,count(found)), "本轮未入批", f"查询 {count(found)} 张，未通过整单或状态核对")
+                    self.result.emit(i, (0,0,count(found)), "本轮未入批", f"查询 {count(found)} 张，计划 0 张" + extra)
                     continue
-                note = f"查询 {count(found)} 张，计划 {planned} 张"
+                note = f"查询 {count(found)} 张，计划 {planned} 张" + extra
             else:
                 selected = {x.code for b in parts for x in b}
                 reason, note = production_detail(found, selected, moved, waiting_codes,
@@ -809,7 +831,7 @@ class Worker(QThread):
                 name = rule.for_items(batch).label
                 if len(parts) > 1 or rule.morning:
                     name += f" · 第{n}/{len(parts)}批"
-                queried = "已计入原规则" if oil_rule(rule) and not found else count(found)
+                queried = "已计入原规则" if rule.split_name and not found else count(found)
                 counts = (len({x.order for x in batch}), count(batch), queried if n == 1 else "同上")
                 rows.append((name, counts, "已计划", f"本批 {count(batch)} 张。{note}"))
                 self.batch_rows[id(batch)] = (i, n-1, rows)
@@ -876,7 +898,7 @@ class Worker(QThread):
                     "订单变化 · 已跳过" if changed else "列表未读全")
                 if displayed:
                     self.batch_status(b, status, " · " + detail)
-                elif not oil_rule(rules[index]):
+                elif not rules[index].split_name:
                     self.result.emit(index, None, status, detail)
                 continue
             except PendingVerification as ex:
@@ -984,6 +1006,10 @@ class Worker(QThread):
                 raise RuntimeError(f"未提交，撤销勾选失败，请人工核对：{ex}") from ex
             raise
         self.store.finish(job, no, "程序建批")
+        if isinstance(self.erp, ConnectedERP):
+            for x in b:
+                if x.reason in ("多件", "成品") and x.order_total:
+                    self.erp.verified_parts[x.reason].setdefault(x.order, {})[x.code] = x.order_total
         self.verified_codes.update(x.code for x in b)
         self.verified_orders.update(x.order for x in b)
         log("已核实批次 " + no)
