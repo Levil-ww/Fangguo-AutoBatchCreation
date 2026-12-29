@@ -443,6 +443,32 @@ class VirtualRows(TestCase):
                     self.assertEqual([r["挂起状态"] for r in result["rows"]], [expected,expected])
             browser.close()
 
+    def test_selection_counter_settles(self):
+        source = Path("factory.js").read_text(encoding="utf8")
+        source = source.replace(
+            "  async function run(){",
+            '  async function run(){if(cmd.op==="clear"){await ensureNoSelection("请先取消页面上的订单勾选");'
+            "return {clear:true};}")
+        source = source.replace("    const current=info();", "    return; const current=info();")
+        source = source.replace("const end=Date.now()+4000;", "const end=Date.now()+600;")
+        with sync_playwright() as pw:
+            browser = pw.chromium.launch(channel="msedge")
+            page = browser.new_page()
+            page.set_content("""<div id="bar"></div>""")
+            args = dict(op="clear")
+            page.evaluate("bar.innerText='已选 0 条'")
+            self.assertEqual(page.evaluate("(" + source + ")", args), {"clear": True})
+            # 审核后列表异步刷新：先读不到已选条数，随后归零
+            page.evaluate("""()=>{bar.innerText='';setTimeout(()=>bar.innerText='已选 0 条',200)}""")
+            self.assertEqual(page.evaluate("(" + source + ")", args), {"clear": True})
+            # 真实残留勾选仍中止，提示沿用原文案
+            page.evaluate("bar.innerText='已选 3 条'")
+            self.assertEqual(page.evaluate("(" + source + ")", args).get("error"), "请先取消页面上的订单勾选")
+            # 一直读不到已选条数时明确报未就绪，不说成有勾选
+            page.evaluate("bar.innerText=''")
+            self.assertIn("无法读取已选条数", page.evaluate("(" + source + ")", args).get("error", ""))
+            browser.close()
+
     def test_background_embedded_table(self):
         import subprocess
         import sys

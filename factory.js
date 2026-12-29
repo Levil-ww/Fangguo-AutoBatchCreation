@@ -32,6 +32,17 @@ function fangguoPage(cmd) {
   const selected=()=>Number(document.body.innerText.match(/已选\s*(\d+)\s*条/)?.[1]??-1);
   const total=()=>Number(document.body.innerText.match(/全部结果\s*[(（]\s*(\d+)\s*条/)?.[1]??-1);
   const busy=()=>all(".el-loading-mask,.el-button.is-loading").length;
+  // 上一批审核成功后列表会异步刷新，期间已选计数可能是旧值或暂时读不到（-1）。
+  // 先等页面加载完再复读一次，避免把刷新窗口误当成人工勾选而中止整轮。
+  async function ensureNoSelection(message){
+    if(selected()===0)return;
+    await wait(()=>!busy(),"页面仍在加载",12000);
+    const end=Date.now()+4000;
+    while(selected()!==0&&Date.now()<end)await sleep(150);
+    const left=selected();
+    if(left===0)return;
+    fail(left<0?"无法读取已选条数，请确认订单审核列表已加载":message);
+  }
   async function search(){
     for(let attempt=0;attempt<2;attempt++){
       guard();
@@ -313,7 +324,7 @@ function fangguoPage(cmd) {
     fail("仍有勾选，请手动取消后再继续");
   }
   async function shops(){
-    if(selected()!==0)fail("请先取消页面上的订单勾选");
+    await ensureNoSelection("请先取消页面上的订单勾选");
     const box=one(all(".el-cascader").filter(e=>e.querySelector('input[placeholder="选择店铺"]') ||
       e.dataset.fgShop),"请展开筛选区，确认「选择店铺」可见");
     box.dataset.fgShop="1";
@@ -386,7 +397,7 @@ function fangguoPage(cmd) {
     }
   }
   async function query(){
-    if(selected()!==0)fail("请先取消页面上的订单勾选");
+    await ensureNoSelection("请先取消页面上的订单勾选");
     const morningProduction=cmd.rule.morning && ["单件","多件"].includes(cmd.rule.reason);
     const mat=material(),col=morningProduction || cmd.op==="options" ? color() : null;
     mat.dataset.fgMaterial="1";
