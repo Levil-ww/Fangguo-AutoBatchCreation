@@ -320,6 +320,21 @@ def edit_morning(owner):
     dialog = QDialog(owner)
     dialog.setWindowTitle("早班规则 · 所有早班任务共用")
     layout = QVBoxLayout(dialog)
+    gallery_row = QHBoxLayout()
+    gallery_row.addWidget(QLabel("标准单件图库"))
+    gallery_path = QLineEdit(owner.store.get("morning_gallery", ""))
+    gallery_path.setClearButtonEnabled(True)
+    gallery_path.setPlaceholderText("选择图库目录后启用核图，留空关闭")
+    gallery_row.addWidget(gallery_path, 1)
+    browse = QPushButton("选择目录…")
+    def choose_gallery():
+        path = QFileDialog.getExistingDirectory(dialog, "选择标准单件图库", gallery_path.text())
+        if path:
+            gallery_path.setText(path)
+    browse.clicked.connect(choose_gallery)
+    gallery_row.addWidget(browse)
+    layout.addLayout(gallery_row)
+    layout.addWidget(QLabel("含子目录，文件名去掉图片扩展名后须与完整商品编码一致。缺图或无法确认的标准单件本轮暂缓。"))
     scroll = QScrollArea()
     scroll.setWidgetResizable(True)
     scroll.setFrameShape(QFrame.NoFrame)
@@ -410,7 +425,7 @@ def edit_morning(owner):
     arrange()
     area = owner.screen().availableGeometry()
     dialog.resize(min(grid.sizeHint().width() + 50, area.width() - 40),
-                  min(grid.sizeHint().height() + 115, area.height() - 90))
+                  min(grid.sizeHint().height() + 190, area.height() - 90))
 
     def save():
         updated = []
@@ -435,6 +450,7 @@ def edit_morning(owner):
                 if r.finished_kind or (set(r.materials.split(",")) & set(other.materials.split(",")) and
                                        (not r.colors or not other.colors or set(r.colors.split(",")) & set(other.colors.split(",")))):
                     return QMessageBox.warning(dialog, "规则重复", f"第 {i+1} 条与前面的启用规则重复，请调整范围或停用其中一条。")
+        owner.store.put("morning_gallery", gallery_path.text().strip())
         owner.store.put("morning_rules", list(map(asdict, updated)))
         owner.morning = updated
         dialog.accept()

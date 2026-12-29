@@ -484,7 +484,7 @@ def split_independent(pools, rules):
         pools[key] = keep
 
 
-def plan(items, rules, now, urgent=60, blocked=(), period=None, limits=None, merged=(), separate=None):
+def plan(items, rules, now, urgent=60, blocked=(), period=None, limits=None, merged=(), separate=None, notes=None):
     groups = defaultdict(list)
     seen = {}
     conflicts = set()
@@ -500,26 +500,36 @@ def plan(items, rules, now, urgent=60, blocked=(), period=None, limits=None, mer
     if separate is None:
         separate = full_finished_mix(seen.values())
     pools = defaultdict(list)
+    def explain(group, reason):
+        if notes is not None:
+            for item in group:
+                notes[item.code] = reason
+
     skipped = sorted(conflicts)
     holds = morning_oil_holds(seen.values()) if any(r.morning for r in rules) else {}
     for (key, finished), g in groups.items():
         if key in conflicts:
+            explain(g, "条码冲突，整单暂缓")
             continue
         if not finished and key in holds:
+            explain(g, holds[key])
             skipped.append(key)
             continue
-        if any(
-            (not x.ok and not (x.partial and x.order in merged))
-            or (
-                not period[0] <= x.pushed <= period[1]
-                if period
-                else x.pushed.date() != now.date()
-            )
-            or x.code in blocked
-            for x in g
-        ):
+        issues = {}
+        for x in g:
+            if not x.ok and not (x.partial and x.order in merged):
+                issues[x.code] = x.exclusion or ("整单未齐" if x.partial else "状态核对未通过")
+            elif not (period[0] <= x.pushed <= period[1] if period else x.pushed.date() == now.date()):
+                issues[x.code] = "超出推单日期"
+            elif x.code in blocked:
+                issues[x.code] = "已处理或条码锁定，请核对建批记录"
+        if issues:
+            explain(g, "同单其他条码暂缓 · " + next(iter(issues.values())))
+            if notes is not None:
+                notes.update(issues)
             skipped.append(key)
             continue
+        explain((x for x in g if held_model(x, now)), "裁剪有图暂缓至 10:30")
         # 整单状态和条码先核对，型号只影响当前条码。
         g = [x for x in g if not held_model(x, now)]
         if not g:
@@ -530,6 +540,7 @@ def plan(items, rules, now, urgent=60, blocked=(), period=None, limits=None, mer
         for x in g:
             n = next((n for n, r in enumerate(rules) if r.enabled and r.matches(x)), None)
             if n is None:
+                explain(g, "同单有商品未匹配启用规则")
                 skipped.append(key)
                 break
             parts[n].append(x)
@@ -537,6 +548,7 @@ def plan(items, rules, now, urgent=60, blocked=(), period=None, limits=None, mer
             for n, part in parts.items():
                 keys = {batch_key(n, rules[n], x, separate) for x in part}
                 if len(keys) != 1:
+                    explain(part, "成品跨材质组，暂缓拆单")
                     skipped.append(key)
                     continue
                 pools[keys.pop()].append(part)
@@ -570,6 +582,7 @@ def plan(items, rules, now, urgent=60, blocked=(), period=None, limits=None, mer
         for g in ordered:
             if remaining is not None:
                 if count(g) > remaining:
+                    explain(g, "未入批 · 超出本轮选量或整单无法放入剩余额度")
                     waiting.extend(g)
                     continue
                 remaining -= count(g)
@@ -589,6 +602,7 @@ def plan(items, rules, now, urgent=60, blocked=(), period=None, limits=None, mer
                 if count(b) >= r.minimum or now.strftime("%H:%M") >= r.cutoff:
                     batches.append((n, b))
                 else:
+                    explain(b, f"未入批 · {count(b)} 张未满最低 {r.minimum} 张，{r.cutoff} 后可收尾")
                     waiting.extend(b)
                 b = []
             b.extend(g)
@@ -599,6 +613,7 @@ def plan(items, rules, now, urgent=60, blocked=(), period=None, limits=None, mer
             if now.strftime("%H:%M") >= r.cutoff or count(b) >= r.minimum:
                 batches.append((n, b))
             else:
+                explain(b, f"未入批 · {count(b)} 张未满最低 {r.minimum} 张，{r.cutoff} 后可收尾")
                 waiting.extend(b)
     if not any(r.morning for r in rules):
         batches.sort(key=lambda pair: (all(priority([x])[0] for x in pair[1]), pair[0]))
@@ -655,9 +670,9 @@ class Store:
         ).fetchall()
 
     def prune_history(self, today):
-        """按本机自然日清理建批明细。未核实的提交保留原记录和锁。"""
+        """按本机自然日清理建批明细。待核实和待解锁的解散批次保留原记录和锁。"""
         cutoff = (today - timedelta(days=self.HISTORY_DAYS - 1)).isoformat()
-        expired = "ts < ? and status <> '待核实'"
+        expired = "ts < ? and status not in ('待核实','已创建后解散')"
         if not self.db.execute(f"select 1 from history where {expired} limit 1", (cutoff,)).fetchone():
             return 0
         with self.db:
@@ -735,9 +750,52 @@ class Store:
             if not no and changed.rowcount:
                 self.db.execute("delete from reserved where job=?", (job,))
 
-    def remember_query(self, now, factory, simulated, items, merged=(), held=()):
+    def review_candidates(self):
+        snapshot = self.get("latest_batch_list", {})
+        numbers = {r["no"] for r in snapshot.get("rows", [])}
+        started = snapshot.get("started") or ""
+        result = {}
+        for job, ts, status, no, raw in self.db.execute(
+                "select id,ts,status,batch,details from history where status in ('待核实','已创建后解散','已核实')"):
+            if status != "已核实":
+                result[job] = status
+            elif no and ts[:10] == snapshot.get("day") and no not in numbers:
+                data = json.loads(raw)
+                if (data.get("factory") and data["factory"] == snapshot.get("factory")
+                        and data.get("verified_at", ts) < started):
+                    result[job] = "列表未见，待查"
+        return result
+
+    def release_dissolved(self, record, codes):
+        job, ts, status, number, raw, _ = record
+        data = json.loads(raw)
+        expected = [x["code"] for x in data["items"]]
+        if (status not in ("已核实", "已创建后解散") or not codes or len(expected) != len(codes)
+                or set(expected) != codes or not data.get("factory")):
+            raise ValueError("解散记录与核验条码不一致")
+        data["released_at"] = datetime.now().isoformat(" ", timespec="seconds")
+        data["released_from"] = status
+        with self.db:
+            changed = self.db.execute(
+                """update history set status='已解散并解锁',details=?
+                   where id=? and ts=? and status=? and batch is ? and details=?""",
+                (json.dumps(data, ensure_ascii=False), job, ts, status, number, raw))
+            locked = {c for c, in self.db.execute("select code from reserved where job=?", (job,))}
+            if changed.rowcount != 1 or locked != codes:
+                raise ValueError("记录或条码锁已变化，未解除锁定")
+            self.db.execute("delete from reserved where job=?", (job,))
+            for x in data["items"]:
+                args = (ts[:10], data["factory"], x["code"], x["order"])
+                self.db.execute("delete from erp_audited where day=? and factory=? and code=? and order_no=? and batch=?",
+                                (*args, number))
+                self.db.execute("""update daily_seen set note='未入批 · 原批次已解散，请重新查询'
+                                   where day=? and factory=? and code=? and order_no=? and simulated=0""", args)
+
+    def remember_query(self, now, factory, simulated, items, merged=(), held=(), notes=None):
         items = list(items)
         def note(x):
+            if notes and x.code in notes:
+                return notes[x.code]
             if x.order in held:
                 return "本轮跳过或关联暂缓"
             if not x.ok and not (x.partial and x.order in merged):
@@ -832,8 +890,8 @@ class Store:
         for factory, code, order, material, reason, time, note in self.db.execute(
                 "select factory,code,order_no,material,reason,seen_at,note from daily_seen "
                 "where day=? and simulated=?", (day, int(simulated))):
-            data[factory, code] = (time, "异常或暂缓" if note else "未入批",
-                                   order, code, material, reason, factory, note or "尚无本日完成记录")
+            data[factory, code] = (time, "异常或暂缓" if note and not note.startswith("未入批 · ") else "未入批",
+                                   order, code, material, reason, factory, (note or "尚无本日完成记录").removeprefix("未入批 · "))
         # 不受建批记录页 500 行显示上限影响；不计演示与已确认未创建。
         for _, ts, status, no, raw, _ in self.history(day, limit=-1):
             if status not in (("模拟",) if simulated else ("已核实", "待核实")):

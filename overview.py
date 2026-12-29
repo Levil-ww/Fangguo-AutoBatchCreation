@@ -97,7 +97,7 @@ class DayOverview(QWidget):
         tools.addWidget(self.back)
         self.search = QLineEdit()
         self.search.setClearButtonEnabled(True)
-        self.search.setPlaceholderText("查订单号、条码、材质或批次号")
+        self.search.setPlaceholderText("查订单号、条码、材质、批次号或未入批原因")
         self.search.textChanged.connect(self.reset_page)
         tools.addWidget(self.search, 1)
         self.counter = QLabel()
@@ -115,7 +115,7 @@ class DayOverview(QWidget):
         layout.addWidget(self.summary, 1)
         self.table = DataTable(
             ["订单号", "条码", "商品编码", "挂起原因", "批次号 / 说明", "记录时间"],
-            (18, 12, 42, 8, 12, 8), (175, 120, 290, 88, 144, 90), compact=True)
+            (18, 12, 32, 8, 22, 8), (175, 120, 220, 88, 214, 90), compact=True)
         layout.addWidget(self.table, 1)
         self.pager = QWidget()
         pages = QHBoxLayout(self.pager)

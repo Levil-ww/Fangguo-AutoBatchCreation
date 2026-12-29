@@ -5,7 +5,7 @@ from PySide6.QtCore import Qt, QTimer, QTime, QLockFile
 from engine import *
 from app_version import VERSION
 from overview import DayOverview
-from worker import Worker
+from worker import Worker, select_batches
 from ui_tables import DataTable, cell, QuantityDelegate, StatusDelegate, status_colors
 from daily_plan import DailyPlan, defaults, resolve, timing, condition, GROUPS
 from plan_dialog import PlanDialog, edit_morning, rule_details
@@ -115,6 +115,8 @@ class Window(QWidget):
         self.worker.message.connect(self.log)
         self.worker.done.connect(self.done)
         self.worker.ask.connect(self.ask)
+        self.worker.review_plan.connect(self.review_plan)
+        self.worker.recovery_done.connect(self.recovered)
         self.worker.quantities.connect(self.choose_counts)
         self.webstate = QLabel("网页 · 未检测")
         self.apistate = QLabel("API · 未测试")
@@ -156,7 +158,8 @@ class Window(QWidget):
             return l
 
         home = page("运行控制")
-        home.setSpacing(10)
+        home.setSpacing(6)
+        home.setContentsMargins(16, 8, 16, 8)
         self.scope_label = QLabel("请在软件内登录方果，推单日期默认今天全天")
         self.scope_label.setStyleSheet("color:#124e8d;font-weight:bold")
         self.worker.display.connect(self.scope_label.setText)
@@ -172,6 +175,8 @@ class Window(QWidget):
         self.build_settings(home)
         self.manual_quantity = QCheckBox("手动选量（忽略最低张数）")
         self.manual_quantity.setToolTip("默认按正式规则模拟。勾选后仅在非早班手动模拟时自选数量。")
+        self.plan_check = QCheckBox("先调整建批计划")
+        self.plan_check.setToolTip("按正式规则生成计划，可调整每批张数上限及执行顺序，之后逐批确认。")
         self.extra_preview = False
         self.execute_button = button("", self.begin, True)
         self.trigger.currentIndexChanged.connect(self.update_execute_button)
@@ -181,11 +186,18 @@ class Window(QWidget):
             home,
             self.execute_button,
             self.manual_quantity,
+            self.plan_check,
             button("暂停 / 继续", self.pause),
             button("停止调度与任务", self.stop),
             None,
             button("使用示例数据预览", lambda: self.start("demo")),
         )
+        self.daily_info = QLabel()
+        self.daily_info.setStyleSheet("color:#176458;font-weight:bold")
+        self.daily_info.setWordWrap(True)
+        self.daily_info.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Preferred)
+        row(home, self.daily_info, button("查看去向", self.open_today),
+            button("处理异常", self.open_issues))
         self.stats = QLabel()
         self.caption = QLabel("本轮查询结果")
         self.caption.setStyleSheet("font-size:16px;font-weight:bold")
@@ -201,7 +213,7 @@ class Window(QWidget):
         for col in (1, 2, 3):
             self.results.setItemDelegateForColumn(col, QuantityDelegate(self.results))
         self.results.setItemDelegateForColumn(4, StatusDelegate(self.results))
-        self.results.setMinimumHeight(206)
+        self.results.setMinimumHeight(158)
         home.addWidget(self.results, 1)
         self.summary = QLabel(
             "每个不同条码计 1 张。沿用内置页日期，模拟运行不提交审核。"
@@ -210,6 +222,7 @@ class Window(QWidget):
         home.addWidget(self.summary)
         self.note = QPlainTextEdit()
         self.note.setReadOnly(True)
+        self.note.setMinimumHeight(44)
         self.note.setMaximumHeight(68)
         self.note.setPlaceholderText("点击结果行查看查询总数、暂缓和缺件原因")
         home.addWidget(self.note)
@@ -283,12 +296,16 @@ class Window(QWidget):
             self.day,
             button("刷新", self.history),
             button("查看明细", self.detail),
-            QLabel(f"保留近 {Store.HISTORY_DAYS} 天，待核实除外"),
+            QLabel(f"保留近 {Store.HISTORY_DAYS} 天，待核实及待解锁除外"),
             None,
             button("同步批次号", self.sync_batches),
             button("核实已创建", lambda: self.resolve(True)),
             button("确认未创建并解除锁定", lambda: self.resolve(False)),
         )
+        self.issues_only = QCheckBox("仅看需核查记录")
+        self.issues_only.toggled.connect(lambda _: self.history())
+        row(hl, self.issues_only, "列表未见不代表已解散。请先在 ERP 核实，再选择记录处理。", None,
+            button("工厂端复核 / 解散解锁", self.recover))
         self.ht = DataTable(
             ["编号", "时间", "状态", "批次号", "方案", "类别", "挂起原因", "张数"],
             (45, 110, 50, 90, 55, 130, 90, 45),
@@ -827,23 +844,47 @@ class Window(QWidget):
         self.refresh()
         self.rt.selectRow(i)
 
+    def open_today(self):
+        self.overview.mode.setCurrentIndex(0)
+        self.overview.change_mode()
+        self.tabs.setCurrentWidget(self.overview)
+
+    def open_issues(self):
+        self.day.setCurrentIndex(0)
+        self.issues_only.setChecked(True)
+        self.history()
+        self.tabs.setCurrentWidget(self.pages["建批记录"])
+
+    def update_daily_info(self, candidates):
+        totals = defaultdict(int)
+        for r in self.store.overview(str(datetime.now().date()), False):
+            totals[r[1]] += 1
+        self.daily_info.setText(
+            f"今日（全部工厂）   已核实 {totals['已核实']} 张    ERP 已建批 {totals['ERP 已建批']} 张    "
+            f"未入批 {totals['未入批']} 张    异常或暂缓 {totals['异常或暂缓']} 张    历史待查 {len(candidates)} 批")
+
     def history(self):
         self.refresh_days()
-        self.records = self.store.history(self.day.currentData())
+        candidates = self.store.review_candidates()
+        self.update_daily_info(candidates)
+        only = self.issues_only.isChecked()
+        self.records = self.store.history(self.day.currentData(), limit=-1 if only else 500)
+        if only:
+            self.records = [r for r in self.records if r[0] in candidates]
         fill(
             self.ht,
             [
                 [
                     seq,
                     t,
-                    s,
+                    candidates.get(job, s),
                     no,
                     d["layout"],
                     d.get("materials") or material_summary(d.get("items") or []) or "—",
                     hang_reason(d["rule"].get("reason")) or "—",
                     d["total"],
                 ]
-                for _, t, s, no, data, seq in self.records
+                for job, t, s, no, data, seq in self.records
                 for d in [json.loads(data)]
             ],
         )
@@ -887,6 +928,42 @@ class Window(QWidget):
         l.addWidget(text)
         d.resize(660, 520)
         d.exec()
+
+    def recover(self):
+        i = self.ht.currentRow()
+        if self.busy or self.schedule or self.batch_running:
+            return QMessageBox.information(self, "工厂端复核", "请先停止调度并等待当前任务结束。")
+        if i < 0 or self.records[i][2] not in ("待核实", "已创建后解散", "已核实"):
+            return QMessageBox.information(self, "工厂端复核", "请选择待核实、已核实或已创建后解散记录。")
+        record = self.records[i]
+        data = json.loads(record[4])
+        scope = self.observed_scope()
+        if not scope or not self.browser or scope[0] != data.get("factory"):
+            return QMessageBox.warning(self, "工厂端复核", "请登录原工厂，打开订单审核页并选择原推单日期。")
+        if record[2] == "待核实":
+            prompt = "只读反查整批条码及订单。完全一致时回填批次号，无法确认时保持锁定。"
+        else:
+            prompt = (f"确认已在 ERP 解散批次 {record[3]}？将更新网页筛选，仅当全部 {len(data['items'])} 个条码"
+                      "均回到未审核、无批次且订单匹配时解除本地锁。解锁后可重新建批。")
+        if not confirm(self, "工厂端复核", prompt):
+            return
+        self.busy = True
+        self.browser.setEnabled(False)
+        self.worker.stop.clear()
+        self.worker.pause.clear()
+        self.update_execute_button()
+        self.state.setText("工厂端复核中")
+        self.worker.queue.put(("recover", record, scope))
+
+    def recovered(self, success, message):
+        self.busy = False
+        self.browser.setEnabled(True)
+        self.state.setText("复核完成" if success else "复核未通过")
+        self.log(message)
+        self.update_execute_button()
+        self.history()
+        self.overview.reload()
+        QMessageBox.information(self, "工厂端复核", message)
 
     def resolve(self, ok):
         i = self.ht.currentRow()
@@ -958,6 +1035,7 @@ class Window(QWidget):
                 self.store.put("latest_batch_list", dict(data, day=day, checked=checked.strftime("%H:%M:%S"),
                                                         started=now.isoformat(" ", timespec="microseconds")))
                 self.overview.batch_notice = ""
+                self.history()
             except (ValueError, sqlite3.Error) as ex:
                 self.overview.batch_notice = f"同步失败 · {str(ex)[:140]}，稍后自动重试。"
                 self.log(self.overview.batch_notice)
@@ -1040,6 +1118,88 @@ class Window(QWidget):
             self.log("同步批次号 · " + note)
         self.history()
 
+    def review_plan(self, payload):
+        try:
+            self.edit_batches(payload)
+        finally:
+            self.worker.reply.set()
+
+    def edit_batches(self, payload):
+        batches, rules, now = payload
+        dialog = QDialog(self)
+        dialog.setWindowTitle("半自动 · 调整本轮计划")
+        dialog.resize(880, min(560, 184 + 44 * len(batches)))
+        layout = QVBoxLayout(dialog)
+        layout.addWidget(QLabel("填 0 跳过该批。同批同单不拆，缩量后未达最低张数则整批暂缓。跨批同单可能只提交部分。"))
+        table = QTableWidget(len(batches), 5)
+        table.setHorizontalHeaderLabels(["执行顺序", "规则及材质", "原计划", "张数上限", "实际计划"])
+        table.horizontalHeader().setSectionResizeMode(1, QHeaderView.Stretch)
+        table.setEditTriggers(QAbstractItemView.NoEditTriggers)
+        table.setSelectionBehavior(QAbstractItemView.SelectRows)
+        table.verticalHeader().hide()
+        table.verticalHeader().setDefaultSectionSize(44)
+        layout.addWidget(table)
+        total = QLabel()
+        order = list(range(len(batches)))
+        limits = [count(b) for _, b in batches]
+        buttons = QDialogButtonBox(QDialogButtonBox.Ok | QDialogButtonBox.Cancel)
+        ok = buttons.button(QDialogButtonBox.Ok)
+        ok.setText("进入逐批确认")
+        buttons.button(QDialogButtonBox.Cancel).setText("取消计划")
+        buttons.accepted.connect(dialog.accept)
+        buttons.rejected.connect(dialog.reject)
+
+        def selection():
+            return [(i, limits[i]) for i in order]
+
+        def update():
+            picked, omitted = select_batches(batches, rules, selection(), now)
+            codes = {x.code for _, batch in picked for x in batch}
+            for row_id, i in enumerate(order):
+                n = sum(x.qty for x in batches[i][1] if x.code in codes)
+                table.setItem(row_id, 4, cell(f"{n} 张" if n else "暂缓"))
+            total.setText(f"执行 {len(picked)} 批，共 {len(codes)} 张    ·    本次排除 {count(omitted)} 张")
+            ok.setEnabled(bool(picked))
+
+        def change(i, value):
+            limits[i] = value
+            update()
+
+        def render():
+            for pos, i in enumerate(order):
+                index, batch = batches[i]
+                rule = rules[index].for_items(batch)
+                label = rule.label
+                if rule.split_name or (rule.reason == "成品" and not rule.grouped_finished):
+                    label += " · " + material_summary(batch)
+                for col, value in enumerate((pos + 1, label, f"{count(batch)} 张")):
+                    item = cell(value)
+                    item.setToolTip(str(value))
+                    table.setItem(pos, col, item)
+                field = QSpinBox()
+                field.setRange(0, count(batch))
+                field.setValue(limits[i])
+                field.valueChanged.connect(lambda value, key=i: change(key, value))
+                table.setCellWidget(pos, 3, field)
+            update()
+
+        def move(delta):
+            i = table.currentRow()
+            j = i + delta
+            if i >= 0 and 0 <= j < len(order):
+                order[i], order[j] = order[j], order[i]
+                render()
+                table.selectRow(j)
+
+        row(layout, button("上移", lambda: move(-1)), button("下移", lambda: move(1)), total, None, buttons)
+        render()
+        table.selectRow(0)
+        try:
+            if dialog.exec():
+                self.worker.selection = selection()
+        finally:
+            dialog.deleteLater()
+
     def choose_counts(self, entries):
         dialog = QDialog(self)
         dialog.setWindowTitle("选择本轮建批张数")
@@ -1070,7 +1230,9 @@ class Window(QWidget):
             box.setTextFormat(Qt.PlainText)
             summary, _, details = desc.partition("\n\n")
             box.setText(summary)
-            box.setInformativeText("确认后真实建批。跳过会暂缓本轮同一订单的后续条码，停止将结束调度。")
+            dates = self.bound_scope[1] if self.bound_scope else ()
+            period = ("推单日期 " + " 至 ".join(dates) + "\n") if dates else ""
+            box.setInformativeText(period + "确认后将再次核对并真实建批。跳过会暂缓本轮同一订单的后续条码，停止将结束调度。")
             box.setDetailedText("订单号 / 条码 / 张数\n" + details)
             submit = box.addButton("确认建批", QMessageBox.AcceptRole)
             skip = box.addButton("跳过本批", QMessageBox.ActionRole)
@@ -1100,6 +1262,8 @@ class Window(QWidget):
         self.manual_quantity.setVisible(self.mode.currentIndex() == 0 and
                                         (self.trigger.currentIndex() == 0 or bool(self.schedule)))
         self.manual_quantity.setEnabled(not self.busy)
+        self.plan_check.setVisible(self.mode.currentIndex() == 1 and self.trigger.currentIndex() == 0)
+        self.plan_check.setEnabled(not self.busy)
         paused = self.worker.pause.is_set()
         preview = self.schedule and self.mode.currentIndex() == 0
         self.execute_button.setEnabled(not self.busy and not paused and bool(not self.schedule or preview))
@@ -1273,7 +1437,9 @@ class Window(QWidget):
             (
                 action,
                 rules, mode, key, self.urgent.value(), factory,
-                self.manual_quantity.isChecked() and mode == 0 and action == "run" and (not self.schedule or extra_preview) and boot is None,
+                (action == "run" and boot is None and
+                 ((mode == 0 and self.manual_quantity.isChecked() and (not self.schedule or extra_preview))
+                  or (mode == 1 and self.plan_check.isChecked() and not self.schedule))),
                 minimum, deadline, boot is not None, extra_preview,
                 *([scope] if scope else []),
             )

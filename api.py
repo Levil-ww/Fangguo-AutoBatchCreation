@@ -61,6 +61,20 @@ class MissingBarcodes(ValueError):
     pass
 
 
+def available(row):
+    t, line, info, _ = row
+    return (
+        line.get("shipStatus") is False
+        and t.get("cancelStatus") is False
+        and not info.get("batchNo")
+        and all(
+            line.get(k) in (False, 0)
+            for k in ["cancelStatus", "lockStatus", "refundStatus"]
+        )
+        and t.get("dfStatus") not in (4, 5)
+    )
+
+
 def enrich(items, rows, partners=None, batched=None):
     items = list(items)
     codes = {x.code for x in items}
@@ -82,16 +96,7 @@ def enrich(items, rows, partners=None, batched=None):
             if due
             else x.deadline
         )
-        ok = (
-            line.get("shipStatus") is False
-            and t.get("cancelStatus") is False
-            and not info.get("batchNo")
-            and all(
-                line.get(k) in (False, 0)
-                for k in ["cancelStatus", "lockStatus", "refundStatus"]
-            )
-            and t.get("dfStatus") not in (4, 5)
-        )
+        ok = available(rows[x.code])
         out.append(
             replace(x, qty=qty, deadline=deadline, ok=x.ok and ok, partial=x.partial and ok)
         )
