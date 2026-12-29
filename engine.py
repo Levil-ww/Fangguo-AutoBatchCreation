@@ -611,6 +611,7 @@ class Store:
 
     # 待核实是真实提交的结果；模拟、演示由人工补录真实批次号，共用同一收尾流程。
     OPEN_STATUS = ("待核实", "模拟", "演示")
+    HISTORY_DAYS = 7
 
     def __init__(self, path):
         self.db = sqlite3.connect(path)
@@ -619,6 +620,9 @@ class Store:
         create table if not exists history(id integer primary key,ts text, status text, batch text, details text);
         create index if not exists history_ts on history(ts);
         create table if not exists reserved(code text primary key,job integer);
+        create table if not exists unfinished_parts(
+            factory text, order_no text, code text, reason text, total integer,
+            primary key(factory,order_no,code));
         create table if not exists daily_seen(
             day text, factory text, simulated integer, code text, order_no text,
             material text, reason text, seen_at text, note text,
@@ -650,8 +654,37 @@ class Store:
             "select id from history where status='待核实'"
         ).fetchall()
 
+    def prune_history(self, today):
+        """按本机自然日清理建批明细。未核实的提交保留原记录和锁。"""
+        cutoff = (today - timedelta(days=self.HISTORY_DAYS - 1)).isoformat()
+        expired = "ts < ? and status <> '待核实'"
+        if not self.db.execute(f"select 1 from history where {expired} limit 1", (cutoff,)).fetchone():
+            return 0
+        with self.db:
+            # history 的整数主键可能复用，旧锁不可随新批次解除。
+            self.db.execute(
+                f"update reserved set job=null where job in (select id from history where {expired})",
+                (cutoff,))
+            # 跨批订单的另一部分仍可能待生产，只保留整单核对需要的条码和件数。
+            for (raw,) in self.db.execute(
+                    "select details from history where ts < ? and status='已核实'", (cutoff,)):
+                data = json.loads(raw)
+                if data.get("factory"):
+                    self.db.executemany(
+                        "insert or replace into unfinished_parts values(?,?,?,?,?)",
+                        ((data["factory"], x["order"], x["code"], x["reason"], x["order_total"])
+                         for x in data["items"] if x["reason"] in ("成品", "多件")
+                         and (x.get("order_total") or 0) > 1))
+            self.db.execute("""delete from unfinished_parts where (factory,order_no) in (
+                select factory,order_no from unfinished_parts group by factory,order_no
+                having count(*) >= max(total))""")
+            return self.db.execute(f"delete from history where {expired}", (cutoff,)).rowcount
+
     def verified_parts(self, factory):
         parts = {"成品": {}, "多件": {}}
+        for order, code, reason, total in self.db.execute(
+                "select order_no,code,reason,total from unfinished_parts where factory=?", (factory,)):
+            parts[reason].setdefault(order, {})[code] = total
         for (details,) in self.db.execute("select details from history where status='已核实'"):
             data = json.loads(details)
             if not factory or data.get("factory") != factory:
@@ -695,7 +728,8 @@ class Store:
             )
             if no and source and changed.rowcount:
                 raw, = self.db.execute("select details from history where id=?", (job,)).fetchone()
-                updated = dict(json.loads(raw), verified_by=source)
+                updated = dict(json.loads(raw), verified_by=source,
+                               verified_at=datetime.now().isoformat(" ", timespec="microseconds"))
                 self.db.execute("update history set details=? where id=?",
                                 (json.dumps(updated, ensure_ascii=False), job))
             if not no and changed.rowcount:
@@ -752,21 +786,43 @@ class Store:
             self.db.executemany("insert into erp_audited values(?,?,?,?,?,?,?,?)", matches)
         return len(matches)
 
-    def batch_overview(self, day):
+    def batch_overview(self, day, factory=None):
         snapshot = self.get("latest_batch_list", {})
-        if snapshot.get("day") != day:
-            return None, []
-        factory = snapshot["factory"]
-        local = set()
-        for _, _, status, no, raw, _ in self.history(day, limit=-1):
-            if status != "已核实":
+        if snapshot.get("day") != day or (factory and snapshot.get("factory") != factory):
+            snapshot = None
+        if snapshot:
+            factory = snapshot["factory"]
+        # 旧版快照只记录同步结束时间，旧建批记录只记录提交时间。
+        started = (snapshot.get("started") or f"{day} {snapshot['checked']}") if snapshot else None
+        rows = {}
+        local = {}
+        for _, ts, status, no, raw, _ in self.history(day, limit=-1):
+            if status != "已核实" or not no:
                 continue
             record = json.loads(raw)
-            if record.get("factory") == factory and record.get("verified_by") == "程序建批":
-                local.add(no)
-        rows = [(x["time"], "本机自动建批" if x["no"] in local else "其他来源",
-                 x["no"], x["qty"], factory) for x in snapshot["rows"]]
-        return snapshot, sorted(rows, reverse=True)
+            if not record.get("factory") or record.get("verified_by") != "程序建批":
+                continue
+            factory = factory or record["factory"]
+            if record["factory"] != factory or no in local:
+                continue
+            items = record.get("items", [])
+            kinds = {x.get("kind") or x.get("reason") for x in items}
+            local[no] = (ts[11:19], "本机自动建批", no, None, record.get("layout", ""),
+                         material_summary(items), "、".join(k for k in PRODUCTION_KINDS if k in kinds))
+            # 查询开始后才核实的批次可能尚未出现在本次 ERP 结果中。
+            if not started or record.get("verified_at", ts) >= started:
+                rows[no] = local[no]
+        def kind_label(value):
+            labels = {"单": "单件", "多": "多件"}
+            return "、".join(labels.get(k, k) for k in (value or "").split("、"))
+        for x in (snapshot or {}).get("rows", []):
+            no = x["no"]
+            previous = local.get(no)
+            rows[no] = (x["time"], "本机自动建批" if previous else "其他来源", no, x["qty"],
+                        x.get("scheme") or (previous[4] if previous else ""),
+                        x.get("category") or (previous[5] if previous else ""),
+                        kind_label(x.get("kind")) or (previous[6] if previous else ""))
+        return snapshot, sorted(rows.values(), key=lambda row: (row[0], row[2]), reverse=True)
 
     def overview(self, day, simulated):
         """按本机记录日、工厂和条码归并。历史核实结果优先于重复查询。"""

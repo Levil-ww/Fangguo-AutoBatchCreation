@@ -18,6 +18,65 @@ class FactoryViews:
             view.deleteLater()
         self.views.clear()
 
+    def sync_batches(self, factory, day, callback):
+        """Use a fresh read-only page; leave the review page and lookup queue alone."""
+        if "today" in self.views:
+            return callback({"error": "批次同步正在进行"})
+        view = QWebEngineView(self.owner.window())
+        view.setWindowFlag(Qt.Window, True)
+        view.setAttribute(Qt.WA_DontShowOnScreen)
+        view.resize(1900, 1000)
+        view.setPage(QWebEnginePage(self.owner.storage, view))
+        view.setZoomFactor(0.8)
+        self.views["today"] = view
+        cmd = dict(op="batchList", auto=True, factory=factory, day=day,
+                   expires=int(time.time()*1000)+90000)
+        timer = QTimer(view)
+        generation = 0
+
+        def finish(result):
+            if self.views.get("today") is not view:
+                return
+            timer.stop()
+            self.views.pop("today")
+            view.deleteLater()
+            if not self.owner.closed:
+                callback(result)
+
+        def receive(value):
+            if not value:
+                return
+            try:
+                result = json.loads(value)
+                if not isinstance(result, dict):
+                    raise ValueError
+            except (ValueError, TypeError):
+                return finish({"error": "批次查询结果无效"})
+            finish(result)
+
+        def poll():
+            if time.time()*1000 >= cmd["expires"]:
+                return finish({"error": "批次管理查询超时"})
+            view.page().runJavaScript("globalThis.fgTodayResult || ''", 1, receive)
+
+        def loaded(ok):
+            nonlocal generation
+            url = view.url()
+            if not ok or url.scheme() != "https" or url.host() != "fangguo.com" or not url.path().startswith("/factory/"):
+                return finish({"error": "后台批次管理未加载，请确认方果登录状态"})
+            generation += 1
+            if generation > 2:
+                return finish({"error": "批次管理页面反复跳转"})
+            view.page().runJavaScript(
+                "globalThis.fgTodayResult='';Promise.resolve((" + self.owner.script + ")(" +
+                json.dumps(cmd) + ")).then(r=>globalThis.fgTodayResult=JSON.stringify(r));void 0", 1)
+
+        timer.timeout.connect(poll)
+        view.loadFinished.connect(loaded)
+        view.show()
+        timer.start(250)
+        view.load(QUrl("https://fangguo.com/factory/usual/orderReview"))
+
     def request(self, cmd, answer):
         if self.busy:
             return answer.put({"error": "工厂端仍在查询"})

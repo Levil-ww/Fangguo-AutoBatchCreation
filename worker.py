@@ -303,19 +303,6 @@ class Worker(QThread):
                     data = {"error": str(ex)[:140]}
                 self.options_ready.emit(token, data)
                 continue
-            if args[0] == "batchList":
-                try:
-                    day = str(datetime.now().date())
-                    data = self.erp.call("batchList", day=day)
-                    now = datetime.now()
-                    if self.stop.is_set() or self.closing.is_set() or str(now.date()) != day:
-                        raise InterruptedError("已停止或跨日，请重新同步")
-                    self.store.put("latest_batch_list", dict(data, day=day, checked=now.strftime("%H:%M:%S")))
-                    message = f"批次同步完成 · 工厂 {data['factory']} · 当前筛选共 {len(data['rows'])} 批"
-                except Exception as ex:
-                    message = "同步失败 · " + str(ex)[:160]
-                self.audited_ready.emit(message)
-                continue
             if args[0] == "audited":
                 _, scope, api_key = args
                 try:

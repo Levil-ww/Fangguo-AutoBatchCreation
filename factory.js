@@ -12,6 +12,7 @@ function fangguoPage(cmd) {
     do{const value=fn();if(value)return value;await sleep(100)}while(Date.now()<end);
     fail(msg);
   };
+  const reviewEditor=()=>one(all(".el-date-editor").filter(e=>e.parentElement.innerText.includes("推单日期")),"请展开筛选区并选择推单日期");
   function info(){
     if(location.origin!=="https://fangguo.com"||location.pathname!=="/factory/usual/orderReview")fail("请返回方果订单审核页");
     const t=document.body.innerText;
@@ -19,7 +20,7 @@ function fangguoPage(cmd) {
     if(!t.includes("批次管理")||!t.includes("订单审核"))fail("审核页菜单未就绪");
     const factory=t.slice(0,300).match(/[（(]\s*(\d+)\s*[）)]/)?.[1];
     if(!factory)fail("无法确认工厂编号，请展开左侧菜单");
-    const editor=one(all(".el-date-editor").filter(e=>e.parentElement.innerText.includes("推单日期")),"请展开筛选区并选择推单日期");
+    const editor=reviewEditor();
     const dates=all("input",editor).map(e=>e.value.trim());
     if(dates.length!==2||dates.some(s=>!/^20\d\d-\d\d-\d\d \d\d:\d\d:\d\d$/.test(s))||dates[0]>dates[1])fail("请先设置有效的推单日期范围");
     return {factory,dates};
@@ -43,9 +44,9 @@ function fangguoPage(cmd) {
     if(left===0)return;
     fail(left<0?"无法读取已选条数，请确认订单审核列表已加载":message);
   }
-  async function search(){
+  async function search(verify=guard){
     for(let attempt=0;attempt<2;attempt++){
-      guard();
+      verify();
       await wait(()=>!busy(),"搜索结果未加载",12000);
       const button=one(all("button").filter(b=>text(b)==="搜索"),"无法定位搜索按钮");
       let loading=false, changed=false, responded=false;
@@ -61,7 +62,9 @@ function fangguoPage(cmd) {
       observer.observe({entryTypes:["resource"]});
       render.observe(document.body,{subtree:true,childList:true,characterData:true,attributes:true,attributeFilter:["class"]});
       try{
-        click(button);
+        verify();
+        if(button.disabled)fail("搜索按钮不可用");
+        button.click();
         await wait(()=>loading||busy()||(responded&&(changed||before!==total())),"搜索未响应");
         break;
       }catch(e){
@@ -71,7 +74,7 @@ function fangguoPage(cmd) {
     }
     await sleep(850);
     await wait(()=>!busy()&&total()>=0,"搜索结果未加载",12000);
-    guard();
+    verify();
   }
   const material=()=>one(all(".el-cascader").filter(e=>e.querySelector('input[placeholder="材质/工艺"]')||e.dataset.fgMaterial),"找不到材质筛选框");
   function color(){
@@ -500,6 +503,9 @@ function fangguoPage(cmd) {
       }
       catalog[field==="材质"?"materials":"colors"]=options;
       if(!matched.length){
+        // 混合查询重查后仍无目标材质，当前列表包含无关材质，不能用它核对订单。
+        if(mixed && isMat && targets.length)
+          return {catalog,rows:[],note:"材质无匹配项，可选："+options.join("、")};
         const rows=await read();
         if(rows.some(r=>targets.includes(r[field])))fail(field+"选项与订单明细不一致，请重新查询");
         return {catalog,rows:[],note:field+"无匹配项，可选："+options.join("、")};
@@ -648,6 +654,62 @@ function fangguoPage(cmd) {
   return run().catch(e=>({error:e.message}));
   async function batchList(){
     const factory=()=>document.body.innerText.slice(0,300).match(/[（(]\s*(\d+)\s*[）)]/)?.[1];
+    if(cmd.auto){
+      const sameFactory=()=>{
+        if(location.origin!=="https://fangguo.com"||!location.pathname.startsWith("/factory/")||
+           factory()!==cmd.factory||Date.now()>cmd.expires)fail("批次查询工厂不一致或已超时");
+      };
+      const exact=(selector,label)=>all(selector).filter(e=>text(e)===label);
+      await wait(()=>factory()&&document.body.innerText.includes("批次管理"),"批次查询页未登录或菜单未加载",18000);
+      sameFactory();
+      if(!document.body.innerText.includes("按批次展示")){
+        const menu=exact("a,li,button,span,div","批次管理").find(e=>!e.querySelector("a,li,button,span,div"));
+        if(!menu)fail("找不到批次管理菜单");
+        menu.click();
+      }
+      await wait(()=>document.body.innerText.includes("按批次展示")&&
+        document.body.innerText.includes("按日期展示")&&!busy(),"批次管理未加载",15000);
+      sameFactory();
+      const tab=exact('[role="tab"],.el-tabs__item,button,span,div',"按批次展示")[0];
+      if(tab)tab.click();
+      await wait(()=>all(".el-date-editor input").length===2&&!busy(),"无法定位合批日期");
+      const allPrint=exact(".el-radio-button,button,[role=radio],.el-radio-button__inner","全部")[0];
+      if(!allPrint)fail("未找到批次管理的全部打印状态");
+      allPrint.click();
+      await sleep(300);
+      await wait(()=>!busy(),"批次列表加载中");
+      sameFactory();
+      const expected=[cmd.day+" 00:00:00",cmd.day+" 23:59:59"];
+      const current=()=>all(".el-date-editor input");
+      const today=()=>current().length===2&&current().every((e,i)=>e.value.trim()===expected[i]);
+      if(!today()){
+        current()[0].click();
+        await sleep(350);
+        const shortcut=exact(".el-picker-panel__shortcut, .el-picker-panel button","今天")[0];
+        if(shortcut)shortcut.click();
+        else{
+          for(let i=0;i<2;i++){
+            const el=current()[i];
+            el.focus();
+            el.value=expected[i];
+            el.dispatchEvent(new Event("input",{bubbles:true}));
+            el.dispatchEvent(new Event("change",{bubbles:true}));
+            await sleep(120);
+          }
+          current()[1].dispatchEvent(new KeyboardEvent("keydown",{key:"Enter",code:"Enter",bubbles:true}));
+        }
+        await sleep(300);
+        const ok=exact(".el-picker-panel button","确定")[0];
+        if(ok&&!ok.disabled)ok.click();
+        document.body.dispatchEvent(new MouseEvent("mousedown",{bubbles:true}));
+        document.body.dispatchEvent(new MouseEvent("mouseup",{bubbles:true}));
+        await wait(today,"无法设置今天全天的合批日期");
+      }
+      await search(()=>{
+        sameFactory();
+        if(!today())fail("合批日期发生变化");
+      });
+    }
     const id=factory(),path=location.href;
     const check=()=>{
       if(location.origin!=="https://fangguo.com" || !location.pathname.startsWith("/factory/") ||
@@ -672,6 +734,13 @@ function fangguoPage(cmd) {
       const root=grid(),scroll=root.matches(".vue-recycle-scroller")?root:root.querySelector(".vue-recycle-scroller,.el-table-v2__body .el-vl__window");
       const h=all(".virtual-table-row-th .virtual-table-row-td,thead th,.el-table-v2__header-cell",root).map(clean);
       const cols=["序号","合批次时间","批次号","打印面单"].map(k=>one(h.flatMap((v,i)=>v===k?[i]:[]),"请显示列："+k));
+      const scheme=h.indexOf("审核方案"), category=h.indexOf("类别"), kind=h.indexOf("单多件");
+      const labels=cell=>{
+        if(!cell)return "";
+        const tags=all(".el-tag",cell);
+        const parts=tags.length?tags.map(clean):text(cell).split(/[、,，\n]+/).map(v=>v.trim());
+        return [...new Set(parts.filter(Boolean))].join("、");
+      };
       const before=result.size;
       if(scroll)scroll.scrollTop=0;
       for(let step=0;step<300;step++){
@@ -684,7 +753,9 @@ function fangguoPage(cmd) {
           const count=progress.match(/^(\d+)\/(\d+)$/);
           if(!/^\d+$/.test(seq)||!stamp.startsWith(cmd.day)||!no||!count||Number(count[1])>Number(count[2]))
             fail("批次数据不完整或日期不符，请核对打印面单列和查询日期");
-          const item={no,time:stamp.slice(10),qty:Number(count[2])};
+          const item={no,time:stamp.slice(10),qty:Number(count[2]),
+            scheme:clean(row.children[scheme]),category:labels(row.children[category]),
+            kind:labels(row.children[kind])};
           if(result.has(no)&&JSON.stringify(result.get(no))!==JSON.stringify(item))fail("批次内容变化，请重查");
           result.set(no,item);
         }
@@ -705,6 +776,55 @@ function fangguoPage(cmd) {
   }
   async function run(){
     if(cmd.op==="batchList")return batchList();
+    if(cmd.op==="reviewToday"){
+      const before=info();
+      if(busy())fail("审核页面加载中");
+      const expected=[cmd.day+" 00:00:00",cmd.day+" 23:59:59"];
+      const today=state=>state.dates.every((d,i)=>d===expected[i]);
+      if(today(before))return {...before,dateChecked:true};
+      if(selected()>0)return before;
+      const editor=reviewEditor();
+      if(editor.contains(document.activeElement)||all(".el-picker-panel").length)return before;
+      if(Date.now()+4800>cmd.expires)fail("审核页面加载中");
+      const start=all("input",editor)[0];
+      // Qt 网页未获焦时面板可能保持隐藏。只使用推单日期框关联的快捷项。
+      const panel=()=>document.getElementById(start.getAttribute("aria-controls")||"");
+      const pick=()=>{
+        const linked=panel();
+        const buttons=linked ? Array.from(linked.querySelectorAll("button.el-picker-panel__shortcut"))
+          : all(".el-picker-panel button");
+        return buttons.find(e=>!e.disabled&&e.textContent.trim()==="今天");
+      };
+      const open=!pick();
+      if(open){
+        start.dispatchEvent(new MouseEvent("mousedown",{bubbles:true,cancelable:true,view:window,buttons:1}));
+        start.focus();
+        start.dispatchEvent(new MouseEvent("mouseup",{bubbles:true,cancelable:true,view:window}));
+        if(!pick())start.click();
+      }
+      try{
+        const shortcut=await wait(pick,"未找到推单日期的今天按钮",1800);
+        const current=info();
+        if(current.factory!==before.factory||current.dates.some((d,i)=>d!==before.dates[i])||
+           selected()>0||Date.now()>=cmd.expires)fail("页面已变化，请核对推单日期");
+        shortcut.click();
+        await sleep(350);
+        const ok=all("button",panel()||shortcut.closest(".el-picker-panel")||editor).find(e=>text(e)==="确定");
+        if(ok&&!ok.disabled)ok.click();
+        await wait(()=>today(info()),"未能自动选择今天全天，请手动核对推单日期",1500);
+      }finally{
+        if(open)start.blur();
+        if(open&&all(".el-picker-panel").length){
+          document.body.dispatchEvent(new MouseEvent("mousedown",{bubbles:true}));
+          document.body.dispatchEvent(new MouseEvent("mouseup",{bubbles:true}));
+        }
+      }
+      await sleep(300);
+      const after=info();
+      if(before.factory!==after.factory)fail("工厂已变化，请核对推单日期");
+      if(!today(after))fail("推单日期已回退，请核对日期");
+      return {...after,dateChecked:true};
+    }
     guard();
     if(cmd.op==="shops"||cmd.op==="matchShops")return shops();
     if(cmd.op==="query"||cmd.op==="options"){

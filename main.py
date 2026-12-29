@@ -157,7 +157,7 @@ class Window(QWidget):
 
         home = page("运行控制")
         home.setSpacing(10)
-        self.scope_label = QLabel("请在软件内登录方果并选择推单日期")
+        self.scope_label = QLabel("请在软件内登录方果，推单日期默认今天全天")
         self.scope_label.setStyleSheet("color:#124e8d;font-weight:bold")
         self.worker.display.connect(self.scope_label.setText)
 
@@ -222,13 +222,18 @@ class Window(QWidget):
         self.action = None
         self.reset_results("待执行")
         self.overview = DayOverview(self.store)
-        self.overview.batch_sync.clicked.connect(self.sync_batch_list)
+        self.batch_running = False
+        self.batch_last = datetime.min
+        self.overview.mode.setCurrentIndex(2)
+        self.overview.batch_sync.clicked.connect(lambda: self.sync_batch_list(True))
+        self.overview.timer.timeout.connect(self.sync_batch_list)
+        self.overview.mode.currentIndexChanged.connect(lambda _: self.sync_batch_list())
         self.overview.sync_requested.connect(self.sync_audited)
         self.worker.audited_ready.connect(self.audited_done)
         self.factory = page("方果 ERP")
         row(
             self.factory,
-            "在此登录并选择推单日期，切回运行控制后保留当前页面。",
+            "推单日期默认今天全天，可手动修改。切回运行控制后保留当前页面。",
             None,
             button("返回订单审核", self.return_review),
             button("运行控制", lambda: tabs.setCurrentWidget(self.pages["运行控制"]), True),
@@ -278,6 +283,7 @@ class Window(QWidget):
             self.day,
             button("刷新", self.history),
             button("查看明细", self.detail),
+            QLabel(f"保留近 {Store.HISTORY_DAYS} 天，待核实除外"),
             None,
             button("同步批次号", self.sync_batches),
             button("核实已创建", lambda: self.resolve(True)),
@@ -310,7 +316,7 @@ class Window(QWidget):
         if self.store.pending():
             self.log("有待核实批次，请先到记录页处理。")
         self.log(
-            "登录后仅识别工厂和日期。请确认店铺订单已同步到工厂，再手动执行或启动调度。"
+            "登录后默认选择今天全天。请核对推单日期，确认订单已同步到工厂，再执行或启动调度。"
         )
         self.timer = QTimer(self)
         self.timer.timeout.connect(self.tick)
@@ -527,6 +533,10 @@ class Window(QWidget):
         self.note.setPlainText(f"已复制 {len(lines)-1} 条规则及表头，可直接粘贴到 Excel。")
 
     def on_tab(self, i):
+        if self.tabs.widget(i) is self.overview:
+            if self.browser and not self.busy and not self.schedule:
+                self.browser.return_from_batches()
+            self.sync_batch_list()
         if self.tabs.widget(i) is self.pages["方果 ERP"] and self.browser is None:
             self.browser = Browser(self.root, self)
             self.browser.can_commit = lambda: not (self.worker.stop.is_set() or self.worker.pause.is_set()
@@ -660,8 +670,13 @@ class Window(QWidget):
 
     def request_web(self, packet):
         if self.browser is None:
-            packet[1].put({"error": "请在「方果 ERP」内登录并选择推单日期", "notClicked": True})
+            packet[1].put({"error": "请在「方果 ERP」内登录并核对推单日期", "notClicked": True})
         else:
+            cmd, answer = packet
+            if cmd["op"] == "status" and not self.busy and not self.schedule and not self.bound_scope:
+                day = datetime.now().date().isoformat()
+                if self.browser.review_day != day and self.browser.review_attempts < 3:
+                    packet = (dict(cmd, op="reviewToday", day=day), answer)
             self.browser.request(packet)
 
     def set_session(self, s):
@@ -834,10 +849,19 @@ class Window(QWidget):
         )
 
     def refresh_days(self):
-        today = datetime.now().strftime("%Y-%m-%d")
+        now = datetime.now().date()
+        today = now.isoformat()
+        previous = getattr(self, "history_day", now)
+        if not self.busy:
+            removed = self.store.prune_history(now)
+            if removed:
+                self.log(f"建批记录 · 已清理 {removed} 条超过 {Store.HISTORY_DAYS} 天的本地记录")
+            self.history_day = now
         days = self.store.history_days()
         counts = dict(days)
         keep = self.day.currentData() if self.day.count() else today
+        if keep == previous.isoformat():
+            keep = today
         options = [(f"全部 · {sum(counts.values())} 条", "")]
         options.append((f"今天 · {counts.get(today, 0)} 条", today))
         options += [(f"{d} · {n} 条", d) for d, n in days if d != today]
@@ -889,14 +913,57 @@ class Window(QWidget):
         self.store.finish(self.records[i][0], no.strip(), "人工核实")
         self.history()
 
-    def sync_batch_list(self):
-        if self.busy or self.schedule:
-            return QMessageBox.information(self, "同步批次", "请等待本轮结束并停止调度。")
-        if not confirm(self, "读取批次管理",
-                       "请在方果 ERP → 批次管理 → 按批次展示中选「全部」，日期设为今天全天，"
-                       "清除其他筛选并搜索，停在第一页。同步将自动翻页，替换上次批次快照，无需 API Key。"):
+    def sync_batch_list(self, manual=False):
+        if self.tabs.currentWidget() is not self.overview:
             return
-        self.start_overview_sync(("batchList",), "读取批次管理中")
+        if self.overview.mode.currentIndex() != 2:
+            if manual:
+                self.batch_last = datetime.min
+                self.overview.mode.setCurrentIndex(2)
+            return
+        now = datetime.now()
+        day = str(now.date())
+        factory = self.worker.factory_id
+        if factory and factory != self.overview.factory:
+            self.overview.factory = factory
+            self.batch_last = datetime.min
+            self.overview.batch_notice = ""
+            self.overview.reload()
+        if self.batch_running or (not manual and self.batch_last.date() == now.date() and now - self.batch_last < timedelta(minutes=30)):
+            return
+        if not self.browser or not factory or "已登录" not in self.webstate.text():
+            self.overview.batch_notice = "等待订单审核页确认登录。若持续等待，请在方果 ERP 点「返回订单审核」。"
+            self.overview.reload()
+            return
+        self.batch_running = True
+        self.overview.batch_sync.setEnabled(False)
+        self.overview.batch_notice = "后台同步今日批次中…"
+        self.overview.reload()
+
+        def finish(data):
+            self.batch_running = False
+            self.overview.batch_sync.setEnabled(True)
+            checked = datetime.now()
+            if str(checked.date()) != day or factory != self.worker.factory_id:
+                self.batch_last = datetime.min
+                self.overview.batch_notice = ""
+                self.overview.reload()
+                return
+            self.batch_last = checked
+            try:
+                if "error" in data:
+                    raise ValueError(data["error"])
+                if data.get("factory") != factory or not isinstance(data.get("rows"), list):
+                    raise ValueError("后台批次工厂或数据不符")
+                self.store.put("latest_batch_list", dict(data, day=day, checked=checked.strftime("%H:%M:%S"),
+                                                        started=now.isoformat(" ", timespec="microseconds")))
+                self.overview.batch_notice = ""
+            except (ValueError, sqlite3.Error) as ex:
+                self.overview.batch_notice = f"同步失败 · {str(ex)[:140]}，稍后自动重试。"
+                self.log(self.overview.batch_notice)
+            self.overview.reload()
+
+        self.browser.factory_views.sync_batches(factory, day, finish)
 
     def sync_audited(self):
         if self.busy or self.schedule:
@@ -925,11 +992,7 @@ class Window(QWidget):
         self.update_execute_button()
         self.state.setText("同步失败" if message.startswith("同步失败") else "同步完成")
         self.overview.sync.setEnabled(True)
-        self.overview.batch_sync.setEnabled(True)
-        if message.startswith("批次同步完成"):
-            self.overview.mode.setCurrentIndex(2)
-            self.overview.search.clear()
-            self.overview.metrics.button(0).setChecked(True)
+        self.overview.batch_sync.setEnabled(not self.batch_running)
         self.overview.feedback.setText(message)
         self.overview.reload()
         self.log(message)
@@ -1150,6 +1213,8 @@ class Window(QWidget):
 
     def tick(self):
         now = datetime.now()
+        if not self.busy and self.history_day != now.date() and not QApplication.activeModalWidget():
+            self.history()
         if self.daily and self.daily.authorized_day and self.daily.authorized_day != now.date():
             self.end_daily()
             return
@@ -1271,6 +1336,8 @@ class Window(QWidget):
         self.extra_preview = False
         self.update_execute_button()
         self.history()
+        if self.worker.verified_codes:
+            self.overview.reload()
 
     def closeEvent(self, event):
         self.stop()
@@ -1278,6 +1345,7 @@ class Window(QWidget):
             event.ignore()
             self.log("等待当前操作结束后请再关闭。")
             return
+        self.timer.stop()
         if self.browser:
             self.browser.closed = True
         self.worker.closing.set()

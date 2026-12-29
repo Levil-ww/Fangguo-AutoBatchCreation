@@ -27,15 +27,34 @@ class Browser(QWebEngineView):
         self.factory_views = FactoryViews(self)
         self.can_commit = lambda: False
         self.seq = 0
+        self.review_day = None
+        self.review_attempts = 0
         self.loadStarted.connect(self.loading)
         self.loadFinished.connect(self.finished)
 
     def loading(self):
         self.seq += 1
         self.loaded = False
+        self.review_day = None
+        self.review_attempts = 0
 
     def finished(self, ok):
         self.loaded = ok
+
+    def return_from_batches(self):
+        """Only leave a confirmed batch list, via the ERP's own review tab."""
+        if self.closed or not self.loaded or self.url().path() == QUrl(URL).path():
+            return
+        self.page().runJavaScript("""
+          (()=>{
+            if(location.origin!=='https://fangguo.com'||!location.pathname.startsWith('/factory/'))return;
+            const body=document.body.innerText;
+            if(!body.includes('按批次展示')||!body.includes('按日期展示'))return;
+            const tabs=[...document.querySelectorAll('a,li,button,span,div')].filter(e=>
+              e.getClientRects().length&&e.innerText.trim()==='订单审核'&&!e.querySelector('a,li,button,span,div'));
+            tabs[0]?.click();
+          })()
+        """, 1)
 
     def refresh_frame(self):
         # Qt pauses animation frames on hidden tabs. The virtual table needs
@@ -65,8 +84,7 @@ class Browser(QWebEngineView):
         if (
             url.scheme() != "https"
             or url.host() != "fangguo.com"
-            or (url.path() != "/factory/usual/orderReview" and
-                not (cmd["op"] == "batchList" and url.path().startswith("/factory/")))
+            or url.path() != "/factory/usual/orderReview"
         ):
             if (url.scheme() == "https" and url.host() == "fangguo.com"
                     and url.path().rstrip("/").lower().endswith("/login")):
@@ -139,6 +157,14 @@ class Browser(QWebEngineView):
                 return error("网页结果无效")
             if not isinstance(result, dict):
                 return error("网页结果无效")
+            if cmd["op"] == "reviewToday":
+                day = cmd["day"]
+                if not result.get("error") and result.get("dates") == [day+" 00:00:00", day+" 23:59:59"]:
+                    self.review_day = day
+                    self.review_attempts = 0
+                elif result.get("error","").startswith(("未找到推单日期", "未能自动选择", "推单日期已回退")):
+                    self.review_attempts += 1
+                    self.window().log(f"推单日期自动定位第 {self.review_attempts} 次失败 · {result['error']}")
             if cmd["op"] == "submit" and result.get("awaitingCommit"):
                 token = cmd["commitKey"]
                 if not self.can_commit():

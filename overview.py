@@ -23,13 +23,23 @@ def summarize(items):
         priority.get(pair[0][1], 3), -len(pair[1]), pair[0]))
 
 
+def batch_count(rows):
+    pending = sum(r[3] is None for r in rows)
+    if pending and pending == len(rows):
+        return f"{pending:,} 批 · 面单待同步"
+    total = sum(r[3] or 0 for r in rows)
+    return f"{len(rows):,} 批 · " + (f"已知 {total:,} 张面单" if pending else f"{total:,} 张面单")
+
+
 class DayOverview(QWidget):
-    """本机当日条码台账，查看与复制不发起 ERP 操作。"""
+    """当日条码台账及本机与 ERP 合并后的批次列表。"""
     sync_requested = Signal()
 
     def __init__(self, store):
         super().__init__()
         self.store = store
+        self.factory = None
+        self.batch_notice = ""
         self.rows = []
         self.version = None
         self.group = None
@@ -46,7 +56,7 @@ class DayOverview(QWidget):
         self.mode.addItems(["真实建批", "模拟运行", "ERP 今日批次"])
         self.mode.currentIndexChanged.connect(self.change_mode)
         bar.addWidget(self.mode)
-        self.batch_sync = QPushButton("同步批次管理")
+        self.batch_sync = QPushButton("立即同步批次")
         self.batch_sync.setToolTip("从方果 ERP 批次管理读取今日批次，无需 API Key")
         bar.addWidget(self.batch_sync)
         self.sync = QPushButton("核对 ERP 已审单")
@@ -120,8 +130,8 @@ class DayOverview(QWidget):
             pages.addWidget(control)
         layout.addWidget(self.pager)
         self.batch_table = DataTable(
-            ["合批次时间", "来源", "批次号", "面单总数", "工厂"],
-            (20, 22, 24, 16, 18), (110, 130, 130, 90, 80), compact=True)
+            ["合批次时间", "批次号", "审核方案", "类别", "单多件", "面单总数", "来源"],
+            (12, 14, 14, 25, 10, 11, 14), (102, 115, 110, 180, 84, 100, 120))
         layout.addWidget(self.batch_table, 1)
         self.timer = QTimer(self)
         self.timer.timeout.connect(self.check_refresh)
@@ -164,23 +174,33 @@ class DayOverview(QWidget):
         self.sync.setVisible(not simulate and not batches)
         self.batch_sync.setVisible(not simulate)
         self.batch_table.setVisible(batches)
-        self.search.setPlaceholderText("查批次号或来源" if batches else "查订单号、条码、商品编码、材质或批次号")
+        self.search.setPlaceholderText("查批次号、审核方案、类别、单多件或来源" if batches else "查订单号、条码、商品编码、材质或批次号")
         self.copy.setText("复制筛选批次号" if batches else "复制筛选订单号")
-        self.feedback.setVisible(not simulate and bool(self.feedback.text()))
+        self.feedback.setVisible(not simulate and not batches and bool(self.feedback.text()))
         self.title.setText(day + "   当天建批总览")
         if batches:
-            snapshot, self.rows = self.store.batch_overview(day)
-            self.labels = ["ERP 今日已建批", "本机自动建批", "其他来源"]
+            snapshot, self.rows = self.store.batch_overview(day, self.factory)
+            self.labels = ["今日已建批", "本机自动建批", "其他来源"]
             for i in range(6):
                 button = self.metrics.button(i)
                 button.setVisible(i < 3)
                 if i < 3:
                     part = [r for r in self.rows if not i or r[1] == self.labels[i]]
-                    count = f"{len(part):,} 批 · {sum(r[3] for r in part):,} 张面单" if snapshot else "未同步"
+                    count = batch_count(part) if snapshot or part else "未同步"
                     button.setText(self.labels[i] + "\n" + count)
-            self.hint.setText((f"工厂 {snapshot['factory']} · {snapshot['checked']} 快照。" if snapshot else "")
-                              + "仅统计批次管理当前筛选结果，张数取打印面单分母。其他来源含本机无法确认的批次。"
-                              "未入批请看「真实建批」中的本机记录。")
+            hint = (f"ERP 最近同步 {snapshot['checked']}。" if snapshot else "")
+            hint += self.batch_notice or "查看期间每 30 分钟自动同步。"
+            pending = sum(r[3] is None for r in self.rows)
+            if pending:
+                hint += f" {pending} 批已在本机核实，面单总数待 ERP 同步。"
+            if any("category" not in x for x in (snapshot or {}).get("rows", [])):
+                hint += "旧快照缺少明细，请重新同步批次管理。"
+            elif snapshot and snapshot["rows"]:
+                missing = [label for i, label in enumerate(("审核方案", "类别", "单多件"), 4)
+                           if not any(r[i] for r in self.rows)]
+                if missing:
+                    hint += "未读到" + "、".join(missing) + "，请检查方果列表设置后重新同步。"
+            self.hint.setText(hint)
             self.render()
             return
         self.rows = self.store.overview(day, simulate)
@@ -236,8 +256,10 @@ class DayOverview(QWidget):
         if batches:
             self.hint.setToolTip("")
             if items:
-                self.counter.setText(f"{len(items):,} 批 · {sum(r[3] for r in items):,} 张面单")
-            self.fill(self.batch_table, items)
+                self.counter.setText(batch_count(items))
+            self.fill(self.batch_table, [
+                (time, no, scheme, category, kind, qty if qty is not None else "待同步", source)
+                for time, source, no, qty, scheme, category, kind in items])
         elif detail:
             factory, status, material = self.group
             self.hint.setText(f"{status}  /  {material or '未知材质'}  /  工厂 {factory or '未知'}    ·    搜索和复制覆盖本组所有页")
