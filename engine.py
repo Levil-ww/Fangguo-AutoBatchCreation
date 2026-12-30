@@ -60,6 +60,7 @@ class Rule:
     splits: list | None = None
     split_name: str = ""
     review_materials: str = ""
+    split_minimum: int = 30  # 早班单件主动均分时每批最低张数，不限制整批放行
 
     @property
     def allows_splits(self):
@@ -376,7 +377,9 @@ def morning_batches(groups, rule):
         if any(count(g) != 1 for g in groups):
             raise ValueError("标准单件含多张，请检查单多类型")
         n = len(groups)
-        parts = min(n, max(2, (n + rule.target - 1) // rule.target))
+        parts = (n + rule.target - 1) // rule.target
+        if parts == 1 and n >= 2 * rule.split_minimum:
+            parts = 2
         if parts:
             size, extra = divmod(n, parts)
             start = 0

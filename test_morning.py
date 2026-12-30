@@ -91,7 +91,7 @@ class Morning(TestCase):
             w.execute("morning", morning_rules(), 0, "", 60)
         self.assertEqual([(c.args[0].reason, c.args[0].materials, len(c.args[1]))
                           for c in w.erp.prepare.call_args_list],
-                         [("单件", "双面格", 5), ("单件", "双面格", 5), ("多件", "防辣椒油", 5)])
+                         [("单件", "双面格", 10), ("多件", "防辣椒油", 5)])
         w.erp.submit.assert_not_called()
 
     def test_materials_follow_available_orders(self):
@@ -168,11 +168,22 @@ class Morning(TestCase):
             w.erp.prepare.assert_not_called()
             w.execute("morning", morning_rules(), 0, "", 60, morning_minimum=2)
             self.assertFalse(w.waiting_morning)
-            self.assertEqual(w.erp.prepare.call_count, 2)
+            self.assertEqual(w.erp.prepare.call_count, 1)
             w.erp.submit.assert_not_called()
 
+    def test_single_split_minimum(self):
+        rule = morning_rules()[0]
+        rule.target, rule.split_minimum = 110, 60
+        for n, expected in [(110, [110]), (111, [56, 55])]:
+            batches, waiting, skipped = plan(singles("吸水皮革", n), [rule], now)
+            self.assertEqual([len(b) for _, b in batches], expected)
+            self.assertFalse(waiting or skipped)
+        rule.split_minimum = 16
+        self.assertEqual([len(b) for _, b in plan(singles("吸水皮革", 32), [rule], now)[0]], [16, 16])
+
     def test_split(self):
-        for n, expected in [(0, []), (1, [1]), (2, [1,1]), (150, [75,75]),
+        for n, expected in [(0, []), (1, [1]), (2, [2]), (32, [32]), (33, [33]),
+                            (59, [59]), (60, [30,30]), (61, [31,30]), (150, [75,75]),
                             (165, [83,82]), (196, [98,98]), (201, [67,67,67])]:
             batches, waiting, skipped = plan(singles("吸水皮革", n), morning_rules(), now)
             self.assertEqual([len(b) for _, b in batches], expected)

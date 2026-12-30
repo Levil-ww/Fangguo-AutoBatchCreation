@@ -132,6 +132,7 @@ class DailyTests(TestCase):
             try:
                 def save(dialog):
                     dialog.findChild(QScrollArea).widget().layout().itemAtPosition(1, 4).widget().setValue(47)
+                    dialog.findChild(QScrollArea).widget().layout().itemAtPosition(1, 5).widget().setValue(20)
                     dialog.findChild(QDialogButtonBox).accepted.emit()
                 with patch.object(QDialog, "exec", save):
                     edit_morning(w)
@@ -146,6 +147,7 @@ class DailyTests(TestCase):
                 saved = w.store.get("morning_rules", [])
                 self.assertEqual([r["reason"] for r in saved[:3]], ["单件","多件","单件"])
                 self.assertEqual(saved[2]["target"],47)
+                self.assertEqual(saved[2]["split_minimum"],20)
                 self.assertEqual(saved[0]["materials"],"双面格,防辣椒油")
                 w.rules = [Rule(materials="双面格,防辣椒油", cutoff="17:20"), Rule()]
                 w.refresh()

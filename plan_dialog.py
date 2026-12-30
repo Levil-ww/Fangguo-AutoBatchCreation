@@ -308,7 +308,7 @@ class PlanDialog(QDialog):
 
 def rule_details(r):
     if r.morning and r.reason == "单件":
-        return f"{r.label} ｜ 每批最多 {r.target} 张，满 2 张起至少均分两批"
+        return f"{r.label} ｜ 每批最多 {r.target} 张，满 {2 * min(r.split_minimum, r.target)} 张起均分两批，超目标按上限均分"
     handling = "允许超量" if r.exceed else "移至下批"
     return f"{r.label} ｜ 目标 {r.target} 张 · 最低 {r.minimum} 张 · {r.cutoff} 后放行尾单 · {handling}"
 
@@ -382,7 +382,7 @@ def edit_morning(owner):
         material.setMinimumWidth(180)
         colors = QLineEdit(r.colors)
         target, minimum = QSpinBox(), QSpinBox()
-        for field, value in ((target, r.target), (minimum, r.minimum)):
+        for field, value in ((target, r.target), (minimum, min(r.split_minimum, r.target) if r.reason == "单件" else r.minimum)):
             field.setRange(1, 99999)
             field.setValue(value)
         cutoff = QTimeEdit(QTime.fromString(r.cutoff, "HH:mm"))
@@ -393,7 +393,7 @@ def edit_morning(owner):
         row = (enabled, QLabel(r.reason + r.finished_kind), material, colors, target, minimum, cutoff, exceed)
         widgets = list(row)
         for j in range(len(row)):
-            if (r.finished_kind and j in (2, 3)) or (r.reason == "单件" and j >= 5):
+            if (r.finished_kind and j in (2, 3)) or (r.reason == "单件" and j >= 6):
                 widgets[j] = QLabel("—")
         for label, step in (("上移", -1), ("下移", 1), ("删除", 0)):
             btn = QPushButton(label)
@@ -402,7 +402,7 @@ def edit_morning(owner):
             widgets.append(btn)
         rows.append((r, row, widgets))
 
-    help_text = QLabel("早班不建独立批，按从上到下的顺序执行。生产单件满 2 张起至少均分两批，成品不限材质。\n"
+    help_text = QLabel("早班不建独立批，按从上到下的顺序执行。成品不限材质。\n生产单件按核图后可用张数计算，够两批最低张数才均分，否则建一批。超过目标时优先按上限均分。\n"
                        "多件防辣椒油含弧形、扇形或编码不全时，同单生产条码暂缓至后续时段。")
     buttons = QDialogButtonBox(QDialogButtonBox.Save | QDialogButtonBox.Cancel)
     layout.addWidget(help_text)
@@ -437,7 +437,9 @@ def edit_morning(owner):
             if minimum.value() > target.value():
                 return QMessageBox.warning(dialog, "检查张数", "最低张数不得超过目标。")
             updated.append(replace(r, enabled=enabled.isChecked(), materials=names(material), colors=names(colors),
-                                   target=target.value(), minimum=minimum.value(), cutoff=cutoff.time().toString("HH:mm"),
+                                   target=target.value(), cutoff=cutoff.time().toString("HH:mm"),
+                                   minimum=r.minimum if r.reason == "单件" else minimum.value(),
+                                   split_minimum=minimum.value() if r.reason == "单件" else r.split_minimum,
                                    exceed=bool(exceed.currentIndex())))
         if not any(r.enabled for r in updated):
             return QMessageBox.warning(dialog, "检查规则", "请至少保留一条早班规则。")
