@@ -59,8 +59,8 @@ class FactoryFlow(TestCase):
         self.fail(op)
 
     def execute(self, mode=1):
-        with patch("api.fetch", side_effect=AssertionError("unexpected API")), patch("connected.time.sleep"):
-            self.w.execute("run", [Rule(node=True, minimum=1)], mode, "", 60, "10732")
+        with patch("connected.time.sleep"):
+            self.w.execute("run", [Rule(node=True, minimum=1)], mode, 60, "10732")
 
     def test_semi(self):
         self.execute()
@@ -121,8 +121,8 @@ class FactoryFlow(TestCase):
     def test_retry_recovers(self):
         self.add_missing_order(recover=True)
         states = []
-        self.w.api_state.connect(states.append)
-        self.w.execute("test", [Rule(node=True)], 1, "", 60)
+        self.w.check_state.connect(states.append)
+        self.w.execute("test", [Rule(node=True)], 1, 60)
         self.assertIn("工厂端已核对 2 码", states)
         self.assertEqual(self.events.count("retry U"), 1)
 
@@ -162,7 +162,7 @@ class FactoryFlow(TestCase):
             self.w.reply.set()
         self.w.review_plan.connect(choose)
         with patch("connected.time.sleep"):
-            self.w.execute("run", [Rule(node=True, minimum=1)], 1, "", 60, "10732", choose=True)
+            self.w.execute("run", [Rule(node=True, minimum=1)], 1, 60, "10732", choose=True)
         self.assertLess(self.events.index("plan"), self.events.index("prepare"))
         self.assertLess(self.events.index("ask"), self.events.index("submit"))
         self.assertEqual(self.w.verified_codes, {"C"})
@@ -170,7 +170,7 @@ class FactoryFlow(TestCase):
     def test_cancel_plan_before_selection(self):
         self.w.review_plan.connect(lambda _: self.w.reply.set())
         with self.assertRaises(InterruptedError), patch("connected.time.sleep"):
-            self.w.execute("run", [Rule(node=True, minimum=1)], 1, "", 60, "10732", choose=True)
+            self.w.execute("run", [Rule(node=True, minimum=1)], 1, 60, "10732", choose=True)
         self.assertNotIn("prepare", self.events)
         self.assertNotIn("submit", self.events)
         self.assertFalse(self.w.store.blocked())
@@ -258,7 +258,7 @@ class FactoryFlow(TestCase):
             read_orders([trade(num=2, barcode="C,C")], {"T"})
 
     def test_read_only(self):
-        self.w.execute("test", [Rule(node=True)], 1, "", 60)
+        self.w.execute("test", [Rule(node=True)], 1, 60)
         self.assertIn("orders", self.events)
         self.assertNotIn("prepare", self.events)
         self.assertNotIn("submit", self.events)

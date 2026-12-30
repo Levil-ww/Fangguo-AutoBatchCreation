@@ -91,7 +91,7 @@ class Followup(TestCase):
             w.erp.query.side_effect = query
             rules = followup_rules([Rule(reason=k, materials="双面格,防辣椒油", minimum=1)
                                     for k in ("单件","多件")])
-            w.execute("run" if manual else "node",rules,0,"",60,choose=manual)
+            w.execute("run" if manual else "node",rules,0,60,choose=manual)
             calls = [c.args[:2] for c in w.erp.prepare.call_args_list]
             codes = [x.code for _,batch in calls for x in batch]
             self.assertEqual(len(set(codes)),singles+multiples+2-blocked)
@@ -127,7 +127,7 @@ class Followup(TestCase):
             return [Item(str(i),str(i),"单件","双面格","标准",1,datetime.now(),model="标准")
                     for i in range(37)]
         worker.erp.query.side_effect = query
-        worker.execute("run",rules,0,"",60)
+        worker.execute("run",rules,0,60)
         data = json.loads(worker.store.db.execute("select details from history").fetchone()[0])
         self.assertEqual(data["total"],37)
         self.assertEqual(data["rule"]["materials"],"双面格")

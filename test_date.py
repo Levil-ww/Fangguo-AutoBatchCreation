@@ -7,6 +7,23 @@ from erp import ERP
 
 
 class DateTest(TestCase):
+    def test_business_page_session(self):
+        source = Path("factory.js").read_text(encoding="utf8")
+        with sync_playwright() as pw:
+            browser = pw.chromium.launch(channel="msedge")
+            page = browser.new_page()
+            page.route("**/*", lambda route: route.fulfill(content_type="text/html",
+                body='<meta charset="utf-8">方果(10732) 批次管理 订单审核 按批次展示'))
+            page.goto("https://fangguo.com/factory/usual/batches")
+            def status():
+                return page.evaluate("(" + source + ")", dict(op="status"))
+            self.assertEqual(status(), dict(factory="10732", reviewReady=False))
+            page.set_content("批次管理")
+            self.assertIn("error", status())
+            page.set_content("方果(10732) 批次管理 订单审核 登录已失效")
+            self.assertEqual(status(), dict(error="登录已失效"))
+            browser.close()
+
     def test_embedded_today_and_manual_range(self):
         source = Path("factory.js").read_text(encoding="utf8")
         with sync_playwright() as pw:

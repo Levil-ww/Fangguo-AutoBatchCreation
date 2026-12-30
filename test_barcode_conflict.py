@@ -42,7 +42,7 @@ class BarcodeConflict(TestCase):
         w.erp.query.side_effect = [[self.a,self.good],[replace(self.a,model="变化")]]
         with patch("worker.datetime") as clock:
             clock.now.return_value = self.now
-            w.execute("run",self.rules,0,"",60)
+            w.execute("run",self.rules,0,60)
         self.assertEqual(w.erp.prepare.call_count,1)
         self.assertEqual(w.erp.prepare.call_args.args[1],[self.good])
         self.assertTrue(any(all(s in m for s in ("条码冲突 01","订单 A","规则 1","规则 2","型号")) for m in self.logs))
@@ -70,7 +70,7 @@ class BarcodeConflict(TestCase):
         w.quantities.connect(select)
         with patch("worker.datetime") as clock:
             clock.now.return_value = self.now
-            w.execute("run",self.rules,0,"",60,choose=True)
+            w.execute("run",self.rules,0,60,choose=True)
         self.assertEqual(amounts,[2])
         self.assertEqual(w.erp.query.call_count,4)
         self.assertCountEqual(w.erp.prepare.call_args.args[1],[self.a,self.good])

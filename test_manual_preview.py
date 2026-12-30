@@ -17,7 +17,7 @@ class ManualPreview(TestCase):
                     clock.now.return_value = datetime(2026, 12, 25, 14, 13)
                     self.assertFalse(w.manual_quantity.isChecked())
                     w.start("run")
-                    self.assertFalse(enqueue.call_args.args[0][6])
+                    self.assertFalse(enqueue.call_args.args[0][5])
                     enqueue.reset_mock()
                     w.done(True)
                     w.manual_quantity.setChecked(True)
@@ -27,7 +27,7 @@ class ManualPreview(TestCase):
                             w.start("run")
                             enqueue.assert_called_once()
                             args = enqueue.call_args.args[0]
-                            self.assertEqual((args[0], args[2], args[6]), ("run", mode, mode == 0))
+                            self.assertEqual((args[0], args[2], args[5]), ("run", mode, mode == 0))
                             enqueue.reset_mock()
                             w.done(True)
             finally:
@@ -43,7 +43,7 @@ class ManualPreview(TestCase):
                 w.browser = Mock()
                 w.trigger.setCurrentIndex(2)
                 w.schedule = 2
-                w.daily = plan = DailyPlan(w.store, w.tasks, (0, "", "123"))
+                w.daily = plan = DailyPlan(w.store, w.tasks, (0, "123"))
                 w.lock_schedule(True)
                 button = w.execute_button
                 with patch.object(w.worker.queue, "put") as enqueue, patch("main.datetime") as clock:
@@ -51,7 +51,7 @@ class ManualPreview(TestCase):
                     button.click()
                     enqueue.assert_called_once()
                     args = enqueue.call_args.args[0]
-                    self.assertEqual((args[0], args[2], args[5], args[6]), ("run", 0, "123", False))
+                    self.assertEqual((args[0], args[2], args[4], args[5]), ("run", 0, "123", False))
                     self.assertTrue(args[-1])
                     self.assertIsNone(w.active_task)
                     self.assertFalse(button.isEnabled())
@@ -93,10 +93,10 @@ class ManualPreview(TestCase):
             worker.limits = {key: n for key, _, n in entries}
             worker.reply.set()
         worker.quantities.connect(select)
-        worker.execute("run",rules,0,"",60,choose=True,extra_preview=True)
+        worker.execute("run",rules,0,60,choose=True,extra_preview=True)
         self.assertEqual({item.code for c in worker.erp.prepare.call_args_list for item in c.args[1]}, {"a","b"})
         self.assertEqual(worker.simulated, {"a", "old"})
         worker.erp.prepare.reset_mock()
-        worker.execute("node",rules,0,"",60)
+        worker.execute("node",rules,0,60)
         self.assertEqual([item.code for item in worker.erp.prepare.call_args.args[1]], ["b"])
         worker.erp.submit.assert_not_called()

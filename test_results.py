@@ -24,7 +24,7 @@ class Results(TestCase):
         w.finished_rows.connect(lambda i, rows: updates.append(rows[0]))
         with patch("worker.datetime") as clock:
             clock.now.return_value = now
-            w.execute("run", [Rule(node=True, minimum=1)], 0, "", 60)
+            w.execute("run", [Rule(node=True, minimum=1)], 0, 60)
         self.assertEqual(updates[-1][1:3], ((26,26,34), "已模拟"))
         self.assertIn("查询 34 张，计划 26 张", updates[-1][3])
         self.assertIn("裁剪有图暂缓至 10:30（8 张）", updates[-1][3])
@@ -77,7 +77,7 @@ class Results(TestCase):
                 w.erp.query.side_effect = query
                 with patch("worker.datetime") as clock:
                     clock.now.return_value = datetime.now().replace(hour=11)
-                    w.execute("run", rules, 0, "", 60)
+                    w.execute("run", rules, 0, 60)
                 with patch("main.QApplication") as q:
                     window.copy_results()
                     lines = q.clipboard.return_value.setText.call_args.args[
@@ -97,31 +97,3 @@ class Results(TestCase):
             finally:
                 window.close()
                 window.store.db.close()
-
-    def test_semi_auto_api_coverage(self):
-        import api
-        now = datetime.now()
-        items = [Item(str(i), str(i), "单件", "双面格", "标准", 1, now) for i in range(26)]
-        complete = {x.code: (dict(tid=x.order, num=1, cancelStatus=False),
-                             dict(shipStatus=False, cancelStatus=False, lockStatus=False,
-                                  refundStatus=False), {}, 1) for x in items}
-        for retry in ({}, {"0": complete["0"]}, complete):
-            w = Worker(None)
-            w.store = Store(":memory:")
-            self.addCleanup(w.store.db.close)
-            w.erp = Mock()
-            w.erp.query.side_effect = lambda rule, rows: api.enrich(items, rows)
-            w.erp.diagnosis.side_effect = str
-            updates = []
-            w.result.connect(lambda i, counts, status, detail: updates.append(status))
-            with patch.object(w, "lookup", side_effect=[{}, retry]) as lookup, patch.object(w, "process_batches") as process:
-                if retry == complete:
-                    w.execute("run", [Rule(minimum=1)], 1, "fake", 60)
-                    self.assertEqual(sum(len(batch) for _, batch in process.call_args.args[0]), 26)
-                else:
-                    with self.assertRaisesRegex(api.MissingBarcodes, f"26 码.*未覆盖 {26-len(retry)} 码"):
-                        w.execute("run", [Rule(minimum=1)], 1, "fake", 60)
-                    self.assertEqual(updates[-1], "接口待核实")
-                    process.assert_not_called()
-                self.assertEqual(lookup.call_count, 2)
-                w.erp.submit.assert_not_called()

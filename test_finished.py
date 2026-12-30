@@ -184,7 +184,7 @@ class Finished(TestCase):
         w.message.connect(messages.append)
         with patch("worker.datetime") as clock:
             clock.now.return_value = now
-            w.execute("node", rules, 0, "", 60)
+            w.execute("node", rules, 0, 60)
         self.assertEqual(
             [(c.args[0].materials, [x.code for x in c.args[1]])
              for c in w.erp.prepare.call_args_list],

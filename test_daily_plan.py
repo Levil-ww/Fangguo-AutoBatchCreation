@@ -16,7 +16,7 @@ class DailyTests(TestCase):
         self.addCleanup(self.store.db.close)
 
     def plan(self, tasks, mode=0, factory="123"):
-        return DailyPlan(self.store, tasks, (mode, "", factory))
+        return DailyPlan(self.store, tasks, (mode, factory))
 
     def test_default_rules(self):
         rules = [Rule(materials="双面格"), Rule(reason="成品")]
@@ -89,7 +89,7 @@ class DailyTests(TestCase):
         w.erp.query.return_value = []
         with patch("worker.datetime") as clock:
             clock.now.return_value = NOW.replace(hour=15)
-            w.execute("node", [Rule()], 0, "", 60, morning_minimum=5, deadline="16:00", scheduled=True)
+            w.execute("node", [Rule()], 0, 60, morning_minimum=5, deadline="16:00", scheduled=True)
             self.assertTrue(w.waiting_morning)
             w.erp.query.assert_called_once()
             w.erp.submit.assert_not_called()

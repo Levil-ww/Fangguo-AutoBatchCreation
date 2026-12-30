@@ -2,7 +2,7 @@ import unittest
 from unittest.mock import patch, MagicMock
 from engine import *
 from erp import parse, ERP
-from api import enrich, verify, fetch
+from api import enrich, verify
 from playwright.sync_api import sync_playwright
 
 now = datetime(2026, 12, 22, 11, 0)
@@ -73,16 +73,7 @@ class Tests(unittest.TestCase):
         db.finish(job, "")
         self.assertFalse(db.blocked())
 
-    def test_zero_codes(self):
-        with patch("api.httpx.Client") as c:
-            response = c.return_value.__enter__.return_value.post.return_value.json
-            for orders in [[], [dict(tradeOrderItems=[dict(barcode=[])])]]:
-                stats = {"orders": 0, "lines": 0}
-                response.return_value = dict(code=0, data=orders)
-                self.assertEqual(fetch("demo", now, lambda: None, stats=stats), {})
-                self.assertEqual(stats, dict(orders=len(orders), lines=len(orders)))
-
-    def test_api(self):
+    def test_order_verification(self):
         line = dict(
             barcode=["1"],
             num=5,
@@ -91,19 +82,15 @@ class Tests(unittest.TestCase):
             lockStatus=False,
             refundStatus=0,
         )
-        order = dict(tid="1", num=5, cancelStatus=False, tradeOrderItems=[line])
-        with patch("api.httpx.Client") as c:
-            c.return_value.__enter__.return_value.post.return_value.json.return_value = dict(
-                code=0, data=[order]
-            )
-            rows = fetch("demo", now, lambda: None)
-            self.assertEqual(enrich([item(1)], rows), [item(1, 1, ok=False)])
-            line["lockStatus"] = True
-            self.assertFalse(enrich([item(1)], rows)[0].ok)
-            rows["1"][2]["batchNo"] = "123"
-            self.assertEqual(verify([item(1)], rows), "123")
-            with self.assertRaises(ValueError):
-                verify([item(1), item(2)], rows)
+        order = dict(tid="1", num=5, cancelStatus=False)
+        rows = {"1": (order, line, {}, 1)}
+        self.assertEqual(enrich([item(1)], rows), [item(1, 1, ok=False)])
+        line["lockStatus"] = True
+        self.assertFalse(enrich([item(1)], rows)[0].ok)
+        rows["1"][2]["batchNo"] = "123"
+        self.assertEqual(verify([item(1)], rows), "123")
+        with self.assertRaises(ValueError):
+            verify([item(1), item(2)], rows)
 
     def test_dom(self):
         with sync_playwright() as p:

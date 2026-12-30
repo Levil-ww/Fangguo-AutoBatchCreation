@@ -7,6 +7,50 @@ from rule_picker import ChoiceButton, RuleSync
 
 
 class TestPicker(unittest.TestCase):
+    def test_split_shop_cache_and_selection(self):
+        from types import SimpleNamespace
+        from PySide6.QtCore import Qt
+        from PySide6.QtWidgets import QWidget, QListWidget, QLineEdit
+        from worker import Worker
+        from engine import Store
+
+        app = QApplication.instance() or QApplication([])
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            worker = Worker(root)
+            worker.store = Store(root / "jobs.db")
+            worker.erp = SimpleNamespace(scope={"factory": "A"})
+            worker.remember_shops({"shops": ["淘宝/甲", "淘宝/乙"]})
+            worker.remember_shops({"shops": ["淘宝/乙", "京东/丙"]})
+            worker.remember_shops({"shops": []})
+            worker.remember_shops({"error": "失败", "shops": ["淘宝/丁"]})
+            worker.store.db.close()
+            parent = QWidget()
+            parent.store = Store(root / "jobs.db")
+            parent.worker = Worker(root)
+            parent.rules = []
+            parent.worker.factory_id = "B"
+            self.assertEqual(parent.worker.shop_catalog(parent.store), ("B", {}))
+            parent.worker.factory_id = ""
+            settings = dict(name="测试", material="双面格", enabled=True, shops="淘宝/甲", words="")
+            observed = []
+
+            def edit():
+                dialog = app.activeModalWidget()
+                listing = dialog.findChild(QListWidget)
+                observed.extend(listing.item(i).text() for i in range(listing.count()))
+                search = next(w for w in dialog.findChildren(QLineEdit) if "搜索" in w.placeholderText())
+                search.setText("京东")
+                if listing.count() == 3 and listing.item(0).isHidden():
+                    listing.item(2).setCheckState(Qt.Checked)
+                next(b for b in dialog.findChildren(QPushButton) if b.text() == "保存规则").click()
+
+            QTimer.singleShot(0, edit)
+            Window.edit_split(parent, parent, settings, set())
+            parent.store.db.close()
+            self.assertEqual(observed, ["淘宝/甲", "淘宝/乙", "京东/丙"])
+            self.assertEqual(settings["shops"], "淘宝/甲,京东/丙")
+
     def test_picker(self):
         app = QApplication.instance() or QApplication([])
         b = ChoiceButton("材质", "旧材质")

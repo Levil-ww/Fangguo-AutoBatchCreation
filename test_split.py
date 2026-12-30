@@ -185,7 +185,7 @@ class Split(TestCase):
         w.erp = e
         w.unread_batches = 0
         batches = [(0,parse([PROD],"多件")), (1,parse([FIN],"成品"))]
-        w.process_batches(batches,RULES,0,"",NOW,e.period,True)
+        w.process_batches(batches,RULES,0,NOW,e.period,True)
         self.assertEqual([c.args[0] for c in e.call.call_args_list],
                          ["query","query","query","prepare","release"])
         self.assertEqual(w.unread_batches,1)
@@ -229,7 +229,7 @@ class Split(TestCase):
         w.finished_rows.connect(lambda i,rows: states.append(rows))
         with patch("worker.datetime") as clock:
             clock.now.return_value = NOW
-            w.execute("run",[Rule(reason="多件",node=True)],0,"",60)
+            w.execute("run",[Rule(reason="多件",node=True)],0,60)
         self.assertEqual(w.erp.prepare.call_count,2)
         self.assertEqual(sorted(row[1][1] for row in states[-1]),[58,59])
         self.assertEqual([row[2] for row in states[-1]],["已模拟","已模拟"])

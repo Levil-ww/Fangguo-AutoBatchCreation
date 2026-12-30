@@ -14,6 +14,7 @@ class OrderChanges(TestCase):
         self.w.store = Store(":memory:")
         self.addCleanup(self.w.store.db.close)
         self.erp = self.w.erp = ConnectedERP(Mock(), Mock(), Mock(), Mock())
+        self.erp.ensure_scope = Mock()
         self.erp.call = Mock(return_value={"ready":True, "after":"生产", "released":True})
         self.rules = [Rule(node=True, minimum=1)]
         data = [dict(PROD, 订单号=str(i), 条码=str(i), 单多="单件", 挂起状态="单件", 总件数="1")
@@ -24,7 +25,7 @@ class OrderChanges(TestCase):
         self.w.unread_batches = 0
 
     def run_batches(self, batches, mode=0):
-        self.w.process_batches([(0, b) for b in batches], self.rules, mode, "test" if mode else "", NOW, None, True)
+        self.w.process_batches([(0, b) for b in batches], self.rules, mode, NOW, None, True)
 
     def test_equal_count_but_replaced_code_holds_only_changed_order(self):
         different = self.batch[:-1] + [replace(self.batch[-1], code="new")]
@@ -57,11 +58,10 @@ class OrderChanges(TestCase):
 
     def test_real_change_skips_before_selection(self):
         self.erp.query = Mock(return_value=[replace(x, ok=False) for x in self.batch])
-        with patch("worker.api.fetch", return_value={}):
-            self.run_batches([self.batch],2)
+        self.run_batches([self.batch],2)
         self.assertEqual(self.erp.query.call_count,2)
         self.assertEqual(self.w.unread_batches,1)
-        self.erp.call.assert_not_called()
+        self.assertEqual([c.args[0] for c in self.erp.call.call_args_list], ["factoryLookup"] * 2)
 
     def test_missing_filter_is_not_reported_as_missing_orders(self):
         self.erp.call.return_value = dict(rows=[], note="材质无匹配项，可选：镜面皮革")
@@ -73,9 +73,9 @@ class OrderChanges(TestCase):
 
     def test_search_timeout_never_selects_real_orders(self):
         self.erp.query = Mock(side_effect=ValueError("搜索未响应"))
-        with patch("worker.api.fetch",return_value={}), self.assertRaisesRegex(ValueError,"筛选复查失败"):
+        with self.assertRaisesRegex(ValueError,"筛选复查失败"):
             self.run_batches([self.batch],2)
-        self.erp.call.assert_not_called()
+        self.erp.call.assert_called_once_with("factoryLookup", kind="ready", values=[])
 
     def test_record_failure_releases_preview(self):
         self.erp.query = Mock(return_value=self.batch)
@@ -92,7 +92,7 @@ class OrderChanges(TestCase):
             self.run_batches([self.batch])
         self.erp.call.assert_called_once()
 
-    def test_preview_uses_same_api_deadline_when_rechecking(self):
+    def test_preview_uses_web_data_when_rechecking(self):
         self.erp.scope = {"factory": "123"}
         self.erp.period = (NOW.replace(hour=0), NOW)
         self.erp.login = Mock()
@@ -100,12 +100,9 @@ class OrderChanges(TestCase):
         self.erp.call = Mock(side_effect=[
             dict(rows=[data]), dict(rows=[data]),
             dict(ready=True, before="生产", after="生产"), dict(released=True)])
-        self.w.lookup = Mock(return_value={"a": (
-            dict(tid="a", num=1, cancelStatus=False, lastLogisticsTime="2026-12-23T15:30:00"),
-            dict(shipStatus=False, cancelStatus=False, lockStatus=False, refundStatus=False), {}, 1)})
         with patch("worker.datetime") as clock:
             clock.now.return_value = NOW
-            self.w.execute("run", self.rules, 0, "test", 60)
+            self.w.execute("run", self.rules, 0, 60)
         self.assertEqual(self.w.simulated, {"a"})
         self.assertEqual([c.args[0] for c in self.erp.call.call_args_list],
                          ["query", "query", "prepare", "release"])

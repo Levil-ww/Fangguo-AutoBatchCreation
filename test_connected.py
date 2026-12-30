@@ -3,7 +3,6 @@ from unittest import TestCase
 from unittest.mock import Mock, patch
 from engine import plan, Item, Rule
 from connected import ConnectedERP, ConnectionLost
-import api
 
 
 class TestConnected(TestCase):
@@ -24,13 +23,6 @@ class TestConnected(TestCase):
             )[2],
             ["a"],
         )
-        with patch("api.httpx.Client") as c:
-            client = c.return_value.__enter__.return_value
-            client.post.return_value.json.return_value = {"code": 0, "data": []}
-            api.fetch("demo", now, lambda: None, period=(prior, now))
-            args = client.post.call_args.kwargs["json"]
-            self.assertEqual(args["timeBegin"], prior.astimezone().isoformat())
-            self.assertEqual(args["timeEnd"], now.astimezone().isoformat())
 
     def test_changed(self):
         e = object.__new__(ConnectedERP)

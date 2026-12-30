@@ -21,27 +21,10 @@ class DailyChecks(TestCase):
         self.w.store = self.db
         self.w.factory_id = "123"
 
-    def test_old_stop_does_not_cancel_sync(self):
-        self.w.stop.set()
-        out = []
-        self.w.sync_ready.connect(lambda jobs,note: out.append((jobs,note)))
-        with patch("api.httpx.Client") as client:
-            post = client.return_value.__enter__.return_value.post
-            post.return_value.json.return_value = dict(code=0,data=[
-                dict(tid="A", tradeOrderItems=[dict(barcodeInfoList=[dict(barcode="1",batchNo="N1")])])])
-            self.w.sync_batches([(7,self.day,[("A","1")])],"fake")
-            self.assertEqual(post.call_count,1)
-            self.assertTrue(self.w.stop.is_set())
-            self.assertEqual(out,[([(7,"N1")],"")])
-            self.w.closing.set()
-            with self.assertRaises(InterruptedError):
-                self.w.sync_batches([(7,self.day,[("A","1")])],"fake")
-            self.assertEqual(post.call_count,1)
-
     def test_window_expires_in_queue(self):
         last = defaults()[-1]
         for minute in [10, 11, 25]:
-            p = DailyPlan(self.db,[last],(1,"",str(minute)))
+            p = DailyPlan(self.db,[last],(1,str(minute)))
             p.collect(self.now)
             result = p.take(self.now.replace(minute=minute))
             if minute == 10:
@@ -52,7 +35,7 @@ class DailyChecks(TestCase):
 
     def test_point_blocked_by_earlier_task(self):
         pu = defaults()[1]
-        p = DailyPlan(self.db,[pu],(1,"","123"))
+        p = DailyPlan(self.db,[pu],(1,"123"))
         p.collect(self.now.replace(hour=9))
         self.assertIsNone(p.take(self.now.replace(hour=9,minute=1)))
 
@@ -60,8 +43,8 @@ class DailyChecks(TestCase):
         rules = [Rule(reason="多件",materials=m,node=True,minimum=minimum)
                  for m in ("双面格","吸水皮革")]
         self.w.process_one = Mock(side_effect=[False,None])
-        self.w.process_batches([(0,[self.a])],rules,1,"",self.now,None,True)
-        self.w.process_batches([(1,after)],rules,1,"",self.now,None,True)
+        self.w.process_batches([(0,[self.a])],rules,1,self.now,None,True)
+        self.w.process_batches([(1,after)],rules,1,self.now,None,True)
 
     def test_skip_also_blocks_next_phase(self):
         self.run_skip(1,[self.b])
@@ -168,15 +151,6 @@ class DailyChecks(TestCase):
         self.assertEqual(view.batch_table.rowCount(),1)
         self.assertEqual(view.batch_table.item(0,5).text(),"36/55")
         self.assertEqual(view.batch_table.item(0,6).text(),"本机自动建批")
-
-    def test_api_orders_without_barcodes(self):
-        self.w.erp = Mock()
-        self.w.erp.inspect.return_value = (dict(factory="123", dates=["a", "b"]), None)
-        with patch("api.httpx.Client") as client:
-            post = client.return_value.__enter__.return_value.post
-            post.return_value.json.return_value = dict(code=0, data=[dict(tid="A", tradeOrderItems=[{}])])
-            result = self.w.sync_audited(("123", ("a", "b")), "fake")
-            self.assertIn("1 单、0 个条码", result)
 
     def test_dissolved_batches_leave_overview_but_keep_history(self):
         from PySide6.QtWidgets import QApplication

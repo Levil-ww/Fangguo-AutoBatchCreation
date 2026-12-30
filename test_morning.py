@@ -44,7 +44,7 @@ class Morning(TestCase):
         data[0] = replace(data[0], product_code="防辣椒油-标准-33x47-小弧形")
         w.erp.query.return_value = data
         w.erp.counts = (2,4)
-        w.execute("morning", [morning_rules()[3]], 0, "", 60)
+        w.execute("morning", [morning_rules()[3]], 0, 60)
         self.assertEqual(w.erp.prepare.call_args.args[1], data[2:])
         held = [r for r in w.store.overview(str(now.date()), True) if r[1]=="异常或暂缓"]
         self.assertEqual({r[3] for r in held}, {x.code for x in data[:2]})
@@ -55,7 +55,6 @@ class Morning(TestCase):
         w.store = Store(":memory:")
         self.addCleanup(w.store.db.close)
         w.erp = Mock()
-        w.lookup = Mock(return_value={})
         rules = morning_rules()
         ordered = [rules[i] for i in (1, 5, 0, 4)]
         def query(r, rows):
@@ -65,8 +64,12 @@ class Morning(TestCase):
             return singles(r.materials.split(",")[0], 1)
         w.erp.query.side_effect = query
         w.erp.submit.return_value = "verified"
-        with patch("worker.api.fetch",return_value={}):
-            w.execute("morning",ordered,2,"dummy",60)
+        from connected import ConnectedERP
+        w.erp.__class__ = ConnectedERP
+        w.erp.scope = {"factory": "123"}
+        w.erp.period = (datetime.min, datetime.max)
+        with patch("worker.factory_lookup.lookup"), patch("worker.api.recheck_selection"):
+            w.execute("morning",ordered,2,60)
         self.assertEqual([c.args[0][0].code for c in w.erp.submit.call_args_list],
                          ["双面格0","多件","吸水皮革0","单件"])
 
@@ -88,7 +91,7 @@ class Morning(TestCase):
         w.erp.query.side_effect = query
         with patch("worker.datetime") as clock:
             clock.now.return_value = now.replace(hour=7, minute=55)
-            w.execute("morning", morning_rules(), 0, "", 60)
+            w.execute("morning", morning_rules(), 0, 60)
         self.assertEqual([(c.args[0].reason, c.args[0].materials, len(c.args[1]))
                           for c in w.erp.prepare.call_args_list],
                          [("单件", "双面格", 10), ("多件", "防辣椒油", 5)])
@@ -163,10 +166,10 @@ class Morning(TestCase):
         w.erp.query.side_effect = query
         with patch("worker.datetime") as clock:
             clock.now.return_value = t
-            w.execute("morning", morning_rules(), 0, "", 60, morning_minimum=3)
+            w.execute("morning", morning_rules(), 0, 60, morning_minimum=3)
             self.assertTrue(w.waiting_morning)
             w.erp.prepare.assert_not_called()
-            w.execute("morning", morning_rules(), 0, "", 60, morning_minimum=2)
+            w.execute("morning", morning_rules(), 0, 60, morning_minimum=2)
             self.assertFalse(w.waiting_morning)
             self.assertEqual(w.erp.prepare.call_count, 1)
             w.erp.submit.assert_not_called()
@@ -209,7 +212,7 @@ class Morning(TestCase):
         results = {}
         w.finished_rows.connect(lambda i, rows: results.update({i: rows}))
         with self.assertRaisesRegex(ValueError, "控件不可用"):
-            w.execute("morning", morning_rules(), 0, "", 60)
+            w.execute("morning", morning_rules(), 0, 60)
         self.assertEqual([row[1][1] for rows in results.values() for row in rows],
                          [94, 94, 60, 60, 1, 1])
         self.assertEqual(results[0][0][2], "模拟异常")
@@ -222,7 +225,6 @@ class Morning(TestCase):
         w.store = Store(":memory:")
         self.addCleanup(w.store.db.close)
         w.erp = Mock()
-        w.lookup = Mock(return_value={})
         def query(r, rows):
             events.append(r.reason)
             if r.reason == "成品":
@@ -239,13 +241,17 @@ class Morning(TestCase):
                 result = singles("双面格",150) + singles("防辣椒油",8)
             w.erp.counts = len({x.order for x in result}), len(result)
             return result
-        def submit(b, key):
+        def submit(b):
             events.append((b[0].kind,len(b)))
             return str(len(events))
         w.erp.query.side_effect = query
         w.erp.submit.side_effect = submit
-        with patch("worker.api.fetch", return_value={}):
-            w.execute("morning", morning_rules(), 2, "dummy", 60)
+        from connected import ConnectedERP
+        w.erp.__class__ = ConnectedERP
+        w.erp.scope = {"factory": "123"}
+        w.erp.period = (datetime.min, datetime.max)
+        with patch("worker.factory_lookup.lookup"), patch("worker.api.recheck_selection"):
+            w.execute("morning", morning_rules(), 2, 60)
         self.assertEqual(events, ["单件","单件","多件","多件",("",83),("",82),("",79),("",79),("",76),("",89),
                                   "成品","成品",("单件",1),("多件",2)])
         self.assertEqual(len(w.store.blocked()),491)
@@ -297,7 +303,6 @@ class Startup(TestCase):
                     window.stop()
                     window.active_task = None
                     window.start.reset_mock()
-                    window.key.setText("test-only")
                     window.mode.setCurrentIndex(2)
                     with patch("main.confirm", return_value=True) as confirm:
                         window.execute_button.click()

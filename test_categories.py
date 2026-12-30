@@ -58,7 +58,7 @@ class Categories(TestCase):
             worker.limits = {key: (0 if total == 1 else 2) for key,_,total in entries}
             worker.reply.set()
         worker.quantities.connect(select)
-        worker.execute("run",followup_rules([Rule(reason="成品",minimum=1)]),0,"",60,choose=True)
+        worker.execute("run",followup_rules([Rule(reason="成品",minimum=1)]),0,60,choose=True)
         self.assertEqual([total for _,_,total in choices],[1,3])
         worker.erp.prepare.assert_called_once()
         batch = worker.erp.prepare.call_args.args[1]
@@ -90,7 +90,7 @@ class Categories(TestCase):
             worker.limits = {entries[0][0]: 30, entries[1][0]: 4}
             worker.reply.set()
         worker.quantities.connect(select)
-        worker.execute("run",followup_rules([Rule(reason="成品", minimum=1)]),0,"",60,choose=True)
+        worker.execute("run",followup_rules([Rule(reason="成品", minimum=1)]),0,60,choose=True)
         records = [json.loads(d) for d, in worker.store.db.execute("select details from history order by id")]
         self.assertEqual([d["total"] for d in records],[30,4])
         self.assertEqual(worker.erp.query.call_count,1)
@@ -120,7 +120,7 @@ class Categories(TestCase):
                     worker.erp.counts = (len(data),len(data))
                     return data
                 worker.erp.query.side_effect = query
-                worker.execute("run", rules, 0, "", 60)
+                worker.execute("run", rules, 0, 60)
                 worker.store.db.close()
                 def table_rows():
                     return [[win.results.item(i,j).text() for j in range(5)]

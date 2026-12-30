@@ -1,9 +1,21 @@
 import threading
 import unittest
-from connected import ConnectedERP
+from connected import ConnectedERP, ConnectionLost
 
 
 class SessionTest(unittest.TestCase):
+    def test_batch_session_cannot_authorize_review(self):
+        review = dict(factory="123", dates=["2026-12-28 00:00:00", "2026-12-28 23:59:59"])
+        batch = dict(factory="123", reviewReady=False)
+        erp = self.session(review, batch, batch, review)
+        self.assertIn("已登录", erp.status())
+        self.assertIn("已登录", erp.status())
+        self.assertIsNone(erp.observed_scope)
+        with self.assertRaisesRegex(ConnectionLost, "返回方果订单审核页"):
+            erp.login()
+        erp.login()
+        self.assertEqual(erp.scope, review)
+
     def session(self, *responses):
         replies = iter(responses)
         def dispatch(packet):

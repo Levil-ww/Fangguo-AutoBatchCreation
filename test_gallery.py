@@ -28,7 +28,6 @@ class GalleryTests(TestCase):
         self.addCleanup(w.store.db.close)
         w.store.put("morning_gallery", str(self.root))
         w.erp = Mock()
-        w.lookup = Mock(return_value={})
         w.erp.query.side_effect = lambda r, rows: [x for x in items if r.matches(x)]
         return w
 
@@ -94,8 +93,12 @@ class GalleryTests(TestCase):
         w.erp.submit.side_effect = ["01", "02"]
         logs = []
         w.message.connect(logs.append)
-        with patch("worker.api.fetch", return_value={}):
-            w.execute("morning", morning_rules(), 2, "dummy", 60)
+        from connected import ConnectedERP
+        w.erp.__class__ = ConnectedERP
+        w.erp.scope = {"factory": "123"}
+        w.erp.period = (datetime.min, datetime.max)
+        with patch("worker.factory_lookup.lookup"), patch("worker.api.recheck_selection"):
+            w.execute("morning", morning_rules(), 2, 60)
         batches = [c.args[0] for c in w.erp.submit.call_args_list]
         self.assertEqual([len(b) for b in batches], [74,73])
         self.assertEqual([c.args[1] for c in w.erp.prepare.call_args_list], batches)
@@ -109,10 +112,10 @@ class GalleryTests(TestCase):
         w = self.worker([self.item])
         with patch("worker.datetime") as clock:
             clock.now.return_value = self.item.pushed.replace(hour=7)
-            w.execute("morning", morning_rules(), 0, "", 60, morning_minimum=1)
+            w.execute("morning", morning_rules(), 0, 60, morning_minimum=1)
             self.assertTrue(w.waiting_morning)
             w.erp.prepare.assert_not_called()
             (self.folder / (self.name + ".psd")).touch()
-            w.execute("morning", morning_rules(), 0, "", 60, morning_minimum=1)
+            w.execute("morning", morning_rules(), 0, 60, morning_minimum=1)
             self.assertEqual(w.erp.prepare.call_args.args[1], [self.item])
             w.erp.submit.assert_not_called()

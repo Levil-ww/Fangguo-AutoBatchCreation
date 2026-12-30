@@ -122,7 +122,7 @@ class Workflow(TestCase):
                 w.plan_check.setChecked(True)
                 with patch.object(w.worker.queue, "put") as enqueue:
                     w.start("run")
-                    self.assertTrue(enqueue.call_args.args[0][6])
+                    self.assertTrue(enqueue.call_args.args[0][5])
                     w.done(True)
                 def edit():
                     dialog = app.activeModalWidget()

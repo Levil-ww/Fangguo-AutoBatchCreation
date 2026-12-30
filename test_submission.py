@@ -2,6 +2,7 @@ from datetime import datetime, timedelta
 from unittest import TestCase
 from unittest.mock import Mock, patch
 from connected import ConnectedERP
+from api import verify
 from engine import Item, Rule, Store
 from worker import Worker, MorningEnded
 
@@ -20,9 +21,11 @@ class Submission(TestCase):
         self.rows = {i:row(i) for i in ("a","b")}
         self.complete = {i:row(i,"N1") for i in ("a","b")}
         w.erp = ConnectedERP(w.check,Mock(),Mock(),w.closing)
+        w.erp.ensure_scope = Mock()
         w.erp.query = Mock(return_value=self.batch)
         self.events = []
         def call(op, **kwargs):
+            if op == "factoryLookup": return {}
             self.events.append(op)
             return dict(ready=True,after="生产",clicked=True,released=True)
         w.erp.call = call
@@ -34,15 +37,20 @@ class Submission(TestCase):
         w.ask.connect(ask)
 
     def execute_batch(self, responses):
-        with patch("api.fetch",side_effect=responses),patch("connected.time.sleep"):
-            self.w.process_batches([(0,self.batch)],[Rule(node=True)],1,"fake",self.now,None,True)
+        self.w.erp.query.side_effect = lambda rule, rows: (rows.update(responses[0]) or self.batch)
+        def verify_batch(erp, batch):
+            return verify(batch, responses.pop(2))
+
+        with patch("factory_lookup.lookup", side_effect=responses[1:2]), \
+                patch("factory_lookup.verify", side_effect=verify_batch), patch("connected.time.sleep"):
+            self.w.process_batches([(0,self.batch)],[Rule(node=True)],1,self.now,None,True)
 
     def test_last_window(self):
         from main import Window
         from daily_plan import defaults
         window, plan = Mock(), Mock()
         window.rules = [Rule()]
-        plan.boot = (1,"fake","123")
+        plan.boot = (1,"123")
         Window.run_task(window,defaults()[-1],plan)
         self.assertEqual(window.start.call_args.args[-1],"17:00")
         Window.run_task(window,defaults()[2],plan)
@@ -53,8 +61,8 @@ class Submission(TestCase):
         c = Item("c","c","单件","双面格","标准",1,self.now)
         self.w.erp.query = Mock(side_effect=[[b],[b],[b],[c]])
         self.w.erp.submit = Mock(return_value="N")
-        with patch("api.fetch",return_value=self.rows):
-            self.w.process_batches([(0,[a,b]),(0,[c])],[Rule(node=True,minimum=1)],2,"fake",self.now,None,True)
+        with patch("factory_lookup.lookup", return_value=self.rows), patch("api.recheck_selection"):
+            self.w.process_batches([(0,[a,b]),(0,[c])],[Rule(node=True,minimum=1)],2,self.now,None,True)
         self.assertEqual(self.w.verified_codes,{"b","c"})
         self.assertEqual(self.w.held_orders,{"a"})
         self.assertEqual([x.args[0] for x in self.w.erp.submit.call_args_list],[[b],[c]])
@@ -63,11 +71,11 @@ class Submission(TestCase):
         a,b = self.batch
         self.w.erp.query = Mock(side_effect=[[],[],[b]])
         self.w.erp.submit = Mock(return_value="N")
-        with patch("api.fetch",return_value=self.rows):
-            self.w.process_batches([(0,[a]),(0,[b])],[Rule(node=True,minimum=1)],2,"fake",self.now,None,True)
+        with patch("factory_lookup.lookup", return_value=self.rows), patch("api.recheck_selection"):
+            self.w.process_batches([(0,[a]),(0,[b])],[Rule(node=True,minimum=1)],2,self.now,None,True)
         self.assertEqual(self.w.verified_codes,{"b"})
         self.assertEqual(self.w.unread_batches,1)
-        self.w.erp.submit.assert_called_once_with([b],"fake")
+        self.w.erp.submit.assert_called_once_with([b])
 
     def test_change_with_release_failure_stops(self):
         self.w.erp.release = Mock(side_effect=ValueError("未取消勾选"))
@@ -88,16 +96,6 @@ class Submission(TestCase):
         self.assertEqual(self.events,["prepare","ask","submit"])
         self.assertTrue(self.w.store.pending())
         self.assertEqual(self.w.store.blocked(),{"a","b"})
-
-    def test_sync(self):
-        result = []
-        self.w.sync_ready.connect(lambda ready,note:result.append(ready))
-        for rows in [{"a":row("a","N1")},dict(self.complete,c=row("c","N1")),
-                     dict(self.complete,b=row("c","N1")),dict(self.complete,b=row("b","N2")),
-                     dict(self.complete,b=row("b")),self.complete]:
-            with patch("api.fetch",return_value=rows):
-                self.w.sync_batches([(1,"2026-12-26",[("a","a"),("b","b")])],"fake")
-        self.assertEqual(result,[[],[],[],[],[],[(1,"N1")]])
 
     def test_skip(self):
         self.decision = "skip"
@@ -200,7 +198,7 @@ class Submission(TestCase):
         for factory,dates in [("2",["a","b"]),("1",["a","c"])]:
             self.w.erp.scope = dict(factory=factory,dates=dates)
             with self.assertRaises(ConnectionLost):
-                self.w.execute("run",[Rule()],1,"key",60,"1",expected_scope=("1",("a","b")))
+                self.w.execute("run",[Rule()],1,60,"1",expected_scope=("1",("a","b")))
         self.w.erp.query.assert_not_called()
 
     def test_browser_stop_before_commit(self):
@@ -238,14 +236,17 @@ class Submission(TestCase):
                 js.call_args.args[-1](reply)
                 self.assertEqual(answer.get_nowait(), expected)
 
-    def test_sync_external_never_releases_pending(self):
+    def seed_legacy_audits(self):
+        with self.w.store.db as db:
+            db.executemany("insert into erp_audited values(?,?,?,?,?,?,?,?)",
+                           [(str(self.now.date()), "1", x.code, x.order, "N1", "12:00:00", x.material, x.reason)
+                            for x in self.batch])
+
+    def test_legacy_audits_never_release_pending(self):
         db = self.w.store
         db.remember_query(self.now,"1",True,self.batch)
         db.record(Rule(),self.batch[1:],factory="1")
-        self.assertEqual(db.sync_audited(self.now,"2",self.complete),0)
-        self.assertEqual(db.sync_audited(self.now,"1",dict(self.complete,a=row("wrong","N1"))),1)
-        self.assertEqual(db.sync_audited(self.now,"1",self.complete),2)
-        self.assertEqual(db.sync_audited(self.now,"1",self.complete),2)
+        self.seed_legacy_audits()
         result = db.overview(str(self.now.date()),False)
         self.assertCountEqual([r[1] for r in result],["ERP 已建批","待核实"])
         self.assertEqual(db.blocked(),{"b"})
@@ -257,7 +258,7 @@ class Submission(TestCase):
         w.erp.query.return_value = self.batch
         for factory in ("A","B","A"):
             w.factory_id = factory
-            w.execute("node",[Rule(node=True,minimum=1)],0,"",60)
+            w.execute("node",[Rule(node=True,minimum=1)],0,60)
         self.assertEqual(w.erp.prepare.call_count,2)
         self.assertEqual(w.erp.submit.call_count,0)
 
@@ -303,19 +304,11 @@ class Submission(TestCase):
             self.assertEqual(page.evaluate("[clicks,menuClicks]"),[2,0])
             browser.close()
 
-    def test_sync_scope_and_program_source(self):
-        from connected import ConnectionLost
+    def test_program_source(self):
         w=self.w
         w.factory_id="1"
         w.store.remember_query(self.now,"1",False,self.batch)
-        scope=("1",("a","b"))
-        info=({"factory":"1","dates":["a","b"]},None)
-        w.erp.inspect=Mock(return_value=info)
-        with patch("worker.api.fetch",return_value=self.complete):
-            w.sync_audited(scope,"fake")
-            w.erp.inspect.side_effect=[info,({"factory":"2","dates":["a","b"]},None)]
-            with self.assertRaises(ConnectionLost):
-                w.sync_audited(scope,"fake")
+        self.seed_legacy_audits()
         day=str(self.now.date())
         self.assertEqual(len(w.store.overview(day,False)),2)
         self.execute_batch([self.rows,self.rows,self.complete])

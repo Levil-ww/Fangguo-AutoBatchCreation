@@ -32,6 +32,25 @@ class QueryPath(TestCase):
         self.erp.prepare(RULES[1], found, None)
         self.assertEqual([c.args[0] for c in self.erp.call.call_args_list], ["query","query","query","prepare"])
 
+    def test_batch_page_only_allows_session_checks(self):
+        import queue
+        from unittest.mock import patch
+        from embedded import Browser, QUrl
+        browser = Mock(closed=False, loaded=True, seq=1, script="function check(){}")
+        browser.url.return_value = QUrl("https://fangguo.com/factory/usual/batches")
+        result = queue.Queue()
+        js = browser.page().runJavaScript
+        with patch("embedded.QTimer.singleShot"):
+            for op in ("status", "reviewToday"):
+                Browser.request(browser, (dict(op=op), result))
+                script, _, callback = js.call_args.args
+                self.assertIn('"op": "status"', script)
+                callback('{"factory":"123","reviewReady":false}')
+                self.assertFalse(result.get_nowait()["reviewReady"])
+            Browser.request(browser, (dict(op="submit", allowSubmit=True), result))
+            self.assertTrue(result.get_nowait()["notClicked"])
+            self.assertEqual(js.call_count, 2)
+
     def test_read_only_retry_and_navigation(self):
         import time, queue
         from unittest.mock import patch

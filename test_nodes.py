@@ -55,7 +55,7 @@ class Nodes(TestCase):
         rules = node_schedule([["09:15", "双面格", "单件"]])["09:15"]
         with patch("worker.datetime") as clock:
             clock.now.return_value = t
-            w.execute("node", rules, 0, "", 60)
+            w.execute("node", rules, 0, 60)
         self.assertEqual(statuses[-1][1:3], ((36,36,47), "已模拟"))
         self.assertIn("查询 47 张，计划 36 张", statuses[-1][3])
         self.assertIn("裁剪有图暂缓至 10:30（11 张）", statuses[-1][3])
@@ -77,7 +77,7 @@ class Nodes(TestCase):
         with patch("worker.datetime") as clock:
             for minute in (29,30):
                 clock.now.return_value = t.replace(minute=minute)
-                w.execute("node",rules,0,"",60)
+                w.execute("node",rules,0,60)
         self.assertEqual([[x.code for x in c.args[1]] for c in w.erp.prepare.call_args_list],
                          [["0"],["1"]])
         w.erp.submit.assert_not_called()
@@ -163,7 +163,7 @@ class Nodes(TestCase):
         rules = node_schedule([["13:00", "双面格,防辣椒油", "单件和多件"]])["13:00"]
         with patch("worker.datetime") as clock:
             clock.now.return_value = now
-            w.execute("node", rules, 0, "", 60)
+            w.execute("node", rules, 0, 60)
         self.assertEqual(
             [(c.args[0].reason, c.args[0].materials, len(c.args[1]))
              for c in w.erp.prepare.call_args_list],
@@ -197,7 +197,7 @@ class Nodes(TestCase):
                 w.erp.query.side_effect = query
                 with patch("worker.datetime") as clock:
                     clock.now.return_value = now
-                    w.execute("node", rules, 0, "", 60)
+                    w.execute("node", rules, 0, 60)
                 w.store.db.close()
                 self.assertEqual(win.results.rowCount(), 3)
                 self.assertEqual(
@@ -226,7 +226,7 @@ class Nodes(TestCase):
         worker.erp.query.side_effect = query
         rules = node_schedule([["13:01","pu防水","单件"]])["13:01"]
         for _ in range(2):
-            worker.execute("node",rules,2,"",60)
+            worker.execute("node",rules,2,60)
         worker.erp.prepare.assert_called_once()
         worker.erp.release.assert_called_once()
         worker.erp.submit.assert_not_called()
@@ -242,7 +242,7 @@ class Nodes(TestCase):
         from daily_plan import DailyPlan, defaults
         store = Store(":memory:")
         self.addCleanup(store.db.close)
-        win.daily = DailyPlan(store, defaults(), (0, "", "123"))
+        win.daily = DailyPlan(store, defaults(), (0, "123"))
         win.rules = [Rule(materials="pu防水")]
         win.run_task.side_effect = lambda *args: Window.run_task(win, *args)
         win.worker.pause.is_set.return_value = False
@@ -251,7 +251,7 @@ class Nodes(TestCase):
             Window.tick(win)
             Window.tick(win)
         win.start.assert_called_once()
-        self.assertEqual(win.start.call_args.args[:2], ("node", (0,"","123")))
+        self.assertEqual(win.start.call_args.args[:2], ("node", (0,"123")))
 
     def test_shift_points(self):
         points = shift_schedule([Rule(materials="双面格,pu防水"), Rule(reason="成品"),
@@ -268,7 +268,7 @@ class Nodes(TestCase):
     def test_windows(self):
         t = datetime(2026,12,24,8,29)
         def make(now):
-            return ShiftPlan(now, shift_schedule([Rule()]), (0,"","123"), 30)
+            return ShiftPlan(now, shift_schedule([Rule()]), (0,"123"), 30)
         self.assertEqual(make(t).take(t)[0], "早班")
         self.assertIsNone(make(t).take(t.replace(minute=30)))
         self.assertIsNone(make(t).take(t.replace(hour=9,minute=1)))
