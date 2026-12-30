@@ -26,16 +26,26 @@ class OrderChanges(TestCase):
     def run_batches(self, batches, mode=0):
         self.w.process_batches([(0, b) for b in batches], self.rules, mode, "test" if mode else "", NOW, None, True)
 
-    def test_equal_count_but_replaced_code_skips_before_selection(self):
+    def test_equal_count_but_replaced_code_holds_only_changed_order(self):
         different = self.batch[:-1] + [replace(self.batch[-1], code="new")]
         following = [replace(self.batch[0], code="next", order="next")]
-        self.erp.query = Mock(side_effect=[different,different,following])
+        self.erp.query = Mock(side_effect=[different,different,different,following])
         self.run_batches([self.batch,following])
-        self.assertEqual(self.w.simulated, {"next"})
-        self.assertEqual([c.args[0] for c in self.erp.call.call_args_list], ["prepare","release"])
-        self.assertEqual(self.erp.call.call_args_list[0].kwargs["codes"], ["next"])
+        self.assertEqual(self.w.simulated, {"next"} | {x.code for x in self.batch[:-1]})
+        prepared = [c.kwargs["codes"] for c in self.erp.call.call_args_list if c.args[0]=="prepare"]
+        self.assertEqual(prepared, [[x.code for x in self.batch[:-1]], ["next"]])
         self.assertIn("25", " ".join(self.messages))
-        self.assertEqual(self.w.unread_batches, 1)
+        self.assertEqual(self.w.unread_batches, 0)
+
+    def test_keep_whole_order_and_respect_minimum(self):
+        a,b,c = self.batch[:3]
+        b = replace(b,order=a.order)
+        self.rules = [Rule(node=True,minimum=2)]
+        self.erp.query = Mock(return_value=[b,c])
+        self.run_batches([[a,b,c]])
+        self.erp.call.assert_not_called()
+        self.assertEqual(self.w.unread_batches,1)
+        self.assertEqual(self.w.held_orders,{a.order,c.order})
 
     def test_one_recheck_restores_same_items(self):
         different = [replace(self.batch[0], model="changed")] + self.batch[1:]
@@ -45,11 +55,12 @@ class OrderChanges(TestCase):
         self.assertEqual(len(self.w.simulated),26)
         self.assertEqual(self.erp.query.call_count,2)
 
-    def test_real_change_stops_before_selection(self):
+    def test_real_change_skips_before_selection(self):
         self.erp.query = Mock(return_value=[replace(x, ok=False) for x in self.batch])
-        with patch("worker.api.fetch", return_value={}), self.assertRaisesRegex(ValueError, "订单已变化"):
+        with patch("worker.api.fetch", return_value={}):
             self.run_batches([self.batch],2)
-        self.erp.query.assert_called_once()
+        self.assertEqual(self.erp.query.call_count,2)
+        self.assertEqual(self.w.unread_batches,1)
         self.erp.call.assert_not_called()
 
     def test_missing_filter_is_not_reported_as_missing_orders(self):

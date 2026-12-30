@@ -109,8 +109,8 @@ class FactoryFlow(TestCase):
                 result["rows"] = [trade(lockStatus=True)]
             return result
         self.w.erp.call = changed
-        with self.assertRaisesRegex(ValueError, "订单已变化"):
-            self.execute(2)
+        self.execute(2)
+        self.assertEqual(self.w.unread_batches,1)
         self.assertNotIn("prepare", self.events)
         self.assertNotIn("submit", self.events)
 
@@ -128,8 +128,8 @@ class FactoryFlow(TestCase):
 
     def test_refund_after_confirmation(self):
         self.change = dict(refundStatus=1)
-        with self.assertRaisesRegex(ValueError, "状态或条码变化"):
-            self.execute()
+        self.execute()
+        self.assertEqual(self.w.unread_batches,1)
         self.assertNotIn("submit", self.events)
         self.assertIn("release", self.events)
 

@@ -24,7 +24,11 @@ class IncompleteList(ValueError):
 
 
 class OrderChanged(ValueError):
-    """Only raised by the comparison before any barcode is selected."""
+    """勾选前复查发现的差异，按整单暂缓。"""
+
+    def __init__(self, message, orders=()):
+        super().__init__(message)
+        self.orders = frozenset(orders)
 
 
 class FilterError(ValueError):
@@ -70,7 +74,9 @@ def check_batch(batch, fresh):
                 if a != b:
                     diff.append(f"{labels.get(key, key)} {a} → {b}")
             details.append(f"条码 {code}：" + "，".join(diff))
-    raise OrderChanged("订单已变化 · " + "；".join(details))
+    orders = {planned[code].order for code in missing.union(changed)}
+    orders.update(current[code].order for code in changed)
+    raise OrderChanged("订单已变化 · " + "；".join(details), orders)
 
 
 class ConnectedERP:

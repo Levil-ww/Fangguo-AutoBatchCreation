@@ -48,6 +48,33 @@ class Submission(TestCase):
         Window.run_task(window,defaults()[2],plan)
         self.assertEqual(window.start.call_args.args[-1],"")
 
+    def test_changed_order_does_not_block_later_batch(self):
+        a,b = self.batch
+        c = Item("c","c","单件","双面格","标准",1,self.now)
+        self.w.erp.query = Mock(side_effect=[[b],[b],[b],[c]])
+        self.w.erp.submit = Mock(return_value="N")
+        with patch("api.fetch",return_value=self.rows):
+            self.w.process_batches([(0,[a,b]),(0,[c])],[Rule(node=True,minimum=1)],2,"fake",self.now,None,True)
+        self.assertEqual(self.w.verified_codes,{"b","c"})
+        self.assertEqual(self.w.held_orders,{"a"})
+        self.assertEqual([x.args[0] for x in self.w.erp.submit.call_args_list],[[b],[c]])
+
+    def test_full_batch_skipped_then_submit_unrelated_order(self):
+        a,b = self.batch
+        self.w.erp.query = Mock(side_effect=[[],[],[b]])
+        self.w.erp.submit = Mock(return_value="N")
+        with patch("api.fetch",return_value=self.rows):
+            self.w.process_batches([(0,[a]),(0,[b])],[Rule(node=True,minimum=1)],2,"fake",self.now,None,True)
+        self.assertEqual(self.w.verified_codes,{"b"})
+        self.assertEqual(self.w.unread_batches,1)
+        self.w.erp.submit.assert_called_once_with([b],"fake")
+
+    def test_change_with_release_failure_stops(self):
+        self.w.erp.release = Mock(side_effect=ValueError("未取消勾选"))
+        with self.assertRaisesRegex(RuntimeError,"撤销失败"):
+            self.execute_batch([self.rows,dict(self.rows,b=row("b","other"))])
+        self.assertEqual(self.events,["prepare","ask"])
+
     def test_success(self):
         self.execute_batch([self.rows,self.rows,self.complete])
         self.assertEqual(self.events,["prepare","ask","submit"])
@@ -86,8 +113,8 @@ class Submission(TestCase):
         self.assertEqual(self.events,["prepare","ask","release"])
 
     def test_change(self):
-        with self.assertRaisesRegex(ValueError,"确认期间"):
-            self.execute_batch([self.rows,dict(self.rows,b=row("b","other"))])
+        self.execute_batch([self.rows,dict(self.rows,b=row("b","other"))])
+        self.assertEqual(self.w.unread_batches,1)
         self.assertEqual(self.events,["prepare","ask","release"])
         self.assertFalse(self.w.store.pending())
 

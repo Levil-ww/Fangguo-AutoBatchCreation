@@ -139,6 +139,10 @@ def verify(batch, rows):
     return verify_codes([(x.order, x.code) for x in batch], rows)
 
 
+class SelectionChanged(ValueError):
+    """提交前复核不一致，必须先撤销勾选。"""
+
+
 def recheck_selection(batch, before, after):
     """等待人工确认期间，订单状态、件数或已建批情况变化时撤销。"""
     def state(row):
@@ -151,4 +155,4 @@ def recheck_selection(batch, before, after):
     def relevant(rows):
         return {code: state(row) for code, row in rows.items() if str(row[0].get("tid")) in orders}
     if any(x.code not in after or str(after[x.code][0].get("tid")) != x.order for x in batch) or relevant(before) != relevant(after):
-        raise ValueError("确认期间订单状态或条码变化，请重新查询")
+        raise SelectionChanged("确认期间订单状态或条码变化，请重新查询")
