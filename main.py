@@ -121,10 +121,9 @@ class Window(QWidget):
         self.worker.recovery_done.connect(self.recovered)
         self.worker.quantities.connect(self.choose_counts)
         self.webstate = QLabel("网页 · 未检测")
-        self.apistate = QLabel("API · 未测试")
+        self.checkstate = QLabel("核验 · 未测试")
         self.worker.session.connect(self.set_session)
-        self.worker.sync_ready.connect(self.synced)
-        self.worker.api_state.connect(lambda s: self.apistate.setText("API · " + s))
+        self.worker.check_state.connect(lambda s: self.checkstate.setText("核验 · " + s))
         self.root = root
         self.browser = None
         box = QVBoxLayout(self)
@@ -138,7 +137,7 @@ class Window(QWidget):
             title,
             None,
             self.webstate,
-            self.apistate,
+            self.checkstate,
             self.state,
             button("打开方果", self.open_factory),
         )
@@ -170,10 +169,6 @@ class Window(QWidget):
         self.trigger = combo(["手动执行", "间隔循环", "定时执行"])
         self.interval = spin(self.store.get("interval", 5), 1440)
         self.urgent = spin(self.store.get("urgent", 60), 1440)
-        self.key = QLineEdit()
-        self.key.textChanged.connect(lambda: self.apistate.setText("API · 未测试"))
-        self.key.setEchoMode(QLineEdit.Password)
-        self.key.setPlaceholderText("留空使用工厂网页登录核验")
         self.build_settings(home)
         self.manual_quantity = QCheckBox("手动选量（忽略最低张数）")
         self.manual_quantity.setToolTip("默认按正式规则模拟。勾选后仅在非早班手动模拟时自选数量。")
@@ -245,8 +240,6 @@ class Window(QWidget):
         self.overview.batch_sync.clicked.connect(lambda: self.sync_batch_list(True))
         self.overview.timer.timeout.connect(self.sync_batch_list)
         self.overview.mode.currentIndexChanged.connect(lambda _: self.sync_batch_list())
-        self.overview.sync_requested.connect(self.sync_audited)
-        self.worker.audited_ready.connect(self.audited_done)
         self.factory = page("方果 ERP")
         row(
             self.factory,
@@ -302,7 +295,6 @@ class Window(QWidget):
             button("查看明细", self.detail),
             QLabel(f"保留近 {Store.HISTORY_DAYS} 天，待核实及待解锁除外"),
             None,
-            button("同步批次号", self.sync_batches),
             button("核实已创建", lambda: self.resolve(True)),
             button("确认未创建并解除锁定", lambda: self.resolve(False)),
         )
@@ -360,15 +352,21 @@ class Window(QWidget):
         home.addWidget(panel)
         grid = QGridLayout(panel)
         grid.setContentsMargins(16, 10, 16, 12)
-        grid.setSpacing(8)
+        grid.setHorizontalSpacing(16)
+        grid.setVerticalSpacing(10)
+        grid.setColumnStretch(1, 1)
         grid.addWidget(self.scope_label, 0, 0, 1, 2)
-        grid.addWidget(button("查看审核页", self.open_factory), 0, 2)
+        actions = QHBoxLayout()
+        actions.setSpacing(8)
+        actions.addWidget(button("只读测试", lambda: self.start("test")))
+        actions.addWidget(button("查看审核页", self.open_factory))
+        grid.addLayout(actions, 0, 2)
         divider = QFrame()
         divider.setFixedHeight(1)
         divider.setStyleSheet("background:#e3ebf5")
         grid.addWidget(divider, 1, 0, 1, 3)
 
-        def section(index, title, *fields, action=None):
+        def section(index, title, *fields):
             label = QLabel(title)
             label.setObjectName("section")
             grid.addWidget(label, index, 0)
@@ -376,11 +374,8 @@ class Window(QWidget):
             line.setSpacing(10)
             for field in fields:
                 line.addWidget(QLabel(field) if isinstance(field, str) else field)
-            if action is None:
-                line.addStretch()
-            else:
-                grid.addWidget(action, index, 2)
-            grid.addLayout(line, index, 1, 1, 2 if action is None else 1)
+            line.addStretch()
+            grid.addLayout(line, index, 1, 1, 2)
 
         # Qt drops native arrows when the subcontrols have custom borders.
         for field in (self.mode, self.trigger, self.urgent, self.interval):
@@ -405,7 +400,10 @@ class Window(QWidget):
 
         self.mode.currentIndexChanged.connect(describe_mode)
         describe_mode(self.mode.currentIndex())
-        section(2, "运行方式", self.mode, mode_hint, "急单阈值", self.urgent)
+        selector_width = max(self.mode.sizeHint().width(), self.trigger.sizeHint().width()) + 28
+        self.mode.setFixedWidth(selector_width)
+        self.trigger.setFixedWidth(selector_width)
+        section(2, "运行方式", self.mode, "急单阈值", self.urgent, mode_hint)
         self.urgent.setToolTip("距截止时间不足设定分钟数的订单优先处理")
         hint = QLabel()
         hint.setObjectName("hint")
@@ -423,15 +421,12 @@ class Window(QWidget):
 
         self.trigger.currentIndexChanged.connect(describe_trigger)
         self.mode.currentIndexChanged.connect(self.update_today)
-        section(3, "执行方式", self.trigger, self.interval, hint, self.plan_button, self.today)
+        section(3, "执行方式", self.trigger, self.interval, self.plan_button, hint, self.today)
         describe_trigger(self.trigger.currentIndex())
-        self.key.setMaximumWidth(500)
-        section(4, "官方接口", self.key, "留空用工厂端核验，填 Key 用官方接口",
-                action=button("只读测试", lambda: self.start("test")))
 
     def plan_view(self):
         return self.daily or DailyPlan(self.store, self.tasks,
-            (self.mode.currentIndex(), self.key.text().strip(), self.worker.factory_id))
+            (self.mode.currentIndex(), self.worker.factory_id))
 
     def edit_plan(self):
         if self.busy and not self.schedule:
@@ -648,15 +643,77 @@ class Window(QWidget):
         enabled = QCheckBox("启用生产独立批，单件和多件合批，最低 1 张")
         enabled.setChecked(settings["enabled"])
         form.addRow(enabled)
-        shops = ChoiceButton("店铺", settings["shops"])
-        shops.available = list(shops.current)
         words = QLineEdit(settings["words"])
-        form.addRow("店铺（多选）", shops)
+        words.setPlaceholderText("多个关键词用逗号分隔，匹配商品编码中的任意位置")
         form.addRow("编码含任一词", words)
-        form.addRow(QLabel("店铺按「平台/店铺名」匹配。关键词用逗号分隔，匹配完整商品编码中的任意位置。"))
         form.addRow(QLabel("店铺留空适用全部店铺，关键词留空适用全部编码。两项至少填一项。"))
-        note = QLabel("登录方果订单审核页，展开筛选区后可同步店铺。")
+
+        toolbar = QHBoxLayout()
+        form.addRow(toolbar)
+        search = QLineEdit()
+        search.setPlaceholderText("搜索平台或店铺名")
+        search.setClearButtonEnabled(True)
+        toolbar.addWidget(search, 1)
+        shops = QListWidget()
+        shops.setMinimumHeight(180)
+        shops.setSelectionMode(QAbstractItemView.NoSelection)
+        shops.setStyleSheet("QListWidget::item { padding: 5px }")
+        form.addRow(shops)
+        note = QLabel()
         note.setWordWrap(True)
+        count = QLabel()
+        status = QHBoxLayout()
+        status.addWidget(note, 1)
+        status.addWidget(count)
+        form.addRow(status)
+
+        def items():
+            return [shops.item(i) for i in range(shops.count())]
+
+        def selected():
+            return [item.text() for item in items() if item.checkState() == Qt.Checked]
+
+        def update_count():
+            count.setText(f"已选 {len(selected())} / {shops.count()} 家")
+
+        def filter_shops():
+            query = search.text().strip().casefold()
+            for item in items():
+                item.setHidden(query not in item.text().casefold())
+
+        def populate(chosen):
+            factory, catalog = self.worker.shop_catalog(self.store)
+            available = catalog.get("shops", [])
+            shops.blockSignals(True)
+            shops.clear()
+            for path in dict.fromkeys(chosen + available):
+                item = QListWidgetItem(path, shops)
+                item.setToolTip(path)
+                item.setCheckState(Qt.Checked if path in chosen else Qt.Unchecked)
+            shops.blockSignals(False)
+            filter_shops()
+            update_count()
+            note.setText(
+                f"工厂 {factory} · 本地店铺更新于 {catalog['updated']}"
+                if available else "登录方果订单审核页，展开筛选区后可同步店铺。"
+            )
+
+        def supplement():
+            value, ok = QInputDialog.getText(dialog, "补充店铺", "平台/店铺名，多个用逗号分隔")
+            if ok and clean(value):
+                search.clear()
+                populate(selected() + clean(value).split(","))
+
+        def clear_checks():
+            shops.blockSignals(True)
+            for item in items():
+                item.setCheckState(Qt.Unchecked)
+            shops.blockSignals(False)
+            update_count()
+
+        search.textChanged.connect(filter_shops)
+        shops.itemChanged.connect(update_count)
+        populate(list(filter(None, settings["shops"].split(","))))
         token = uuid4().hex
         def fetch():
             sync.setEnabled(False)
@@ -666,21 +723,27 @@ class Window(QWidget):
             if key != token:
                 return
             sync.setEnabled(True)
-            shops.available = result.get("shops", shops.available)
-            note.setText(result.get("error") or f"已读取 {len(shops.available)} 家店铺，请在上方选择。")
+            if result.get("error") or not result.get("shops"):
+                note.setText(result.get("error") or "未读取到店铺，已保留本地列表。")
+                return
+            populate(selected())
+
         def save():
             name, mat = title.text().strip(), material.currentText().strip()
             values = clean(words.text())
             if not name or name in taken or not mat or clean(mat) != mat or "," in mat:
                 note.setText("请填写不重复的规则名称，并选择一种生产材质。")
                 return
-            if not (shops.current or values) or any(not all(path.partition("/")) for path in shops.current):
+            chosen = selected()
+            if not (chosen or values) or any(not all(path.partition("/")) for path in chosen):
                 note.setText("请填写平台/店铺名或至少一个编码关键词。")
                 return
-            settings.update(name=name, material=mat, enabled=enabled.isChecked(), shops=shops.value(), words=values)
+            settings.update(name=name, material=mat, enabled=enabled.isChecked(), shops=",".join(chosen), words=values)
             dialog.accept()
         sync = button("同步方果店铺", fetch)
-        form.addRow(sync, note)
+        for action in (sync, button("手动补充", supplement), button("清空勾选", clear_checks)):
+            action.setAutoDefault(False)
+            toolbar.addWidget(action)
         form.addRow(button("保存规则", save, True))
         self.worker.options_ready.connect(receive)
         try:
@@ -1065,81 +1128,6 @@ class Window(QWidget):
 
         self.browser.factory_views.sync_batches(factory, day, finish)
 
-    def sync_audited(self):
-        if self.busy or self.schedule:
-            return QMessageBox.information(self, "同步已审单", "请等待本轮结束并停止调度。")
-        scope = self.observed_scope()
-        key = self.key.text().strip()
-        if not key or not scope or "已登录" not in self.webstate.text():
-            return QMessageBox.warning(self, "同步已审单", "请登录工厂并在运行控制填写同一工厂的 API Key。")
-        if not confirm(self, "只读同步今日已审单",
-                       f"请确认 API Key 属于工厂 {scope[0]}。仅匹配本机今天查到的同订单、同条码，"
-                       "更新该厂今日同步结果，不提交审核、不解除锁定。"):
-            return
-        self.start_overview_sync(("audited", scope, key), "同步已审单中")
-
-    def start_overview_sync(self, task, status):
-        self.busy = True
-        self.worker.stop.clear()
-        self.update_execute_button()
-        self.overview.sync.setEnabled(False)
-        self.overview.batch_sync.setEnabled(False)
-        self.state.setText(status)
-        self.worker.queue.put(task)
-
-    def audited_done(self, message):
-        self.busy = False
-        self.update_execute_button()
-        self.state.setText("同步失败" if message.startswith("同步失败") else "同步完成")
-        self.overview.sync.setEnabled(True)
-        self.overview.batch_sync.setEnabled(not self.batch_running)
-        self.overview.feedback.setText(message)
-        self.overview.reload()
-        self.log(message)
-
-    def sync_batches(self):
-        if self.busy or self.schedule:
-            return self.log("请先停止任务")
-        if not self.key.text().strip():
-            return QMessageBox.warning(
-                self, "同步批次号", "请先在「运行控制」填写工厂 API Key，仅用于只读反查批次号。"
-            )
-        i = self.ht.currentRow()
-        picked = [self.records[i]] if i >= 0 else self.records
-        jobs = [
-            (job, ts, [(x["order"], x["code"]) for x in json.loads(data)["items"]])
-            for job, ts, status, no, data, _ in picked
-            if not no and status in self.store.OPEN_STATUS
-        ]
-        if not jobs:
-            return self.log("同步批次号 · 当前视图没有待补录批次号的记录")
-        if not confirm(
-            self,
-            "同步批次号",
-            f"从方果开放接口按订单号和条码只读反查批次号，回填 {len(jobs)} 条记录。\n"
-            "不提交审核、不修改订单状态，查不到或匹配到多个批次号的记录保持原状。",
-        ):
-            return
-        self.log(f"同步批次号 · 只读反查 {len(jobs)} 条记录")
-        self.busy = True
-        self.update_execute_button()
-        self.state.setText("同步批次号中")
-        self.worker.queue.put(("sync", jobs, self.key.text().strip()))
-
-    def synced(self, ready, note):
-        self.busy = False
-        self.update_execute_button()
-        self.state.setText("同步完成，请查看日志" if note else "同步完成")
-        for job, no in ready:
-            self.store.finish(job, no, "接口回填")
-        if ready:
-            self.log(f"同步批次号 · 已回填 {len(ready)} 条")
-        elif not note:
-            self.log("同步批次号 · 未匹配到批次号，记录保持原状")
-        if note:
-            self.log("同步批次号 · " + note)
-        self.history()
-
     def review_plan(self, payload):
         try:
             self.edit_batches(payload)
@@ -1300,7 +1288,7 @@ class Window(QWidget):
 
     def lock_schedule(self, locked):
         self.update_execute_button()
-        for field in (self.mode, self.key, self.trigger, self.interval, self.urgent):
+        for field in (self.mode, self.trigger, self.interval, self.urgent):
             field.setEnabled(not locked)
         self.plan_button.setText("查看今日计划" if locked else "编辑定时计划")
 
@@ -1322,12 +1310,12 @@ class Window(QWidget):
         mode = self.mode.currentIndex()
         plan = self.plan_view()
         scope = self.observed_scope()
-        if (mode or trigger) and (not scope or scope[0] != plan.boot[2] or "已登录" not in self.webstate.text()):
-            return QMessageBox.warning(self, "启动检查", "请等待登录识别并确认工厂、推单日期。")
+        if (mode or trigger) and (not scope or scope[0] != plan.boot[1] or "已登录" not in self.webstate.text()):
+            return QMessageBox.warning(self, "启动检查", "请返回订单审核页，确认登录工厂和推单日期。")
         detail = ""
         if trigger == 2:
             plan.authorized_day = datetime.now().date()
-            if not plan.boot[2] or "已登录" not in self.webstate.text():
+            if not plan.boot[1] or "已登录" not in self.webstate.text():
                 return QMessageBox.warning(self, "定时执行", "请先登录工厂")
             if not plan.tasks or any(not resolve(t, self.rules, self.morning) for t in plan.tasks):
                 msg = "请启用至少一项任务，并检查各任务的建批规则。"
@@ -1336,11 +1324,11 @@ class Window(QWidget):
                 f'{timing(t)} {t["name"]} · {condition(t)} · {GROUPS[t["group"]]}' for t in plan.tasks)
         prompt = "将按网页日期真实审核建批，请核对工厂和计划。"
         if mode == 2 and trigger == 2:
-            prompt = f"确认工厂 {plan.boot[2]} 的订单已同步？仅今日自动审核建批，不再逐批确认。"
+            prompt = f"确认工厂 {plan.boot[1]} 的订单已同步？仅今日自动审核建批，不再逐批确认。"
         if scope:
             detail = f"\n工厂 {scope[0]} · 推单日期 {' 至 '.join(scope[1])}" + detail
         if mode:
-            detail += "\n核验方式：" + ("官方 API Key" if plan.boot[1] else "工厂端网页登录")
+            detail += "\n核验方式：工厂端网页登录"
         if mode and not confirm(self, "开启真实操作", prompt + detail):
             return
         self.store.put("interval", self.interval.value())
@@ -1359,7 +1347,7 @@ class Window(QWidget):
 
     def run_task(self, t, plan, manual=False):
         now = datetime.now()
-        mode, key, factory = plan.boot
+        mode, factory = plan.boot
         if manual:
             if self.busy or self.schedule:
                 return
@@ -1370,7 +1358,7 @@ class Window(QWidget):
                 return QMessageBox.warning(self, "今日已处理", plan.records[t["id"]])
             scope = self.observed_scope()
             if not scope or scope[0] != factory:
-                return QMessageBox.warning(self, "立即执行", "请等待识别工厂和日期")
+                return QMessageBox.warning(self, "立即执行", "请返回订单审核页，确认工厂和推单日期。")
             if not confirm(self, "立即执行", f'{t["name"]} · {self.mode.currentText()}，忽略时间和数量条件，占用今日执行次数。\n' + self.scope_label.text()):
                 return
             self.bound_scope = scope
@@ -1430,13 +1418,13 @@ class Window(QWidget):
         rules = node_rules or (resolve({"group": 0}, self.rules, self.morning) if action == "morning" else production_rules(self.rules))
         specs = [] if action == "morning" else independent_rules(self.store)
         rules = [replace(r, splits=specs if r.allows_splits else []) for r in rules]
-        mode, key, factory = boot or (self.mode.currentIndex(), self.key.text().strip(), None)
+        mode, factory = boot or (self.mode.currentIndex(), None)
         if not mode and action == "run" and not self.schedule and boot is None and not self.manual_quantity.isChecked():
             extra_preview = True
         self.extra_preview = extra_preview
         if extra_preview:
             mode = 0
-            factory = self.daily.boot[2] if self.daily else self.worker.factory_id
+            factory = self.daily.boot[1] if self.daily else self.worker.factory_id
         if action in ("run", "demo", "morning", "node"):
             self.reset_results(
                 ({"morning": "早班 · ", "node": "节点 · "}.get(action, ""))
@@ -1458,7 +1446,7 @@ class Window(QWidget):
         self.worker.queue.put(
             (
                 action,
-                rules, mode, key, self.urgent.value(), factory,
+                rules, mode, self.urgent.value(), factory,
                 (action == "run" and boot is None and
                  ((mode == 0 and self.manual_quantity.isChecked() and (not self.schedule or extra_preview))
                   or (mode == 1 and self.plan_check.isChecked() and not self.schedule))),

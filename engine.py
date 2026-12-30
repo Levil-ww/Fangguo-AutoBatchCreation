@@ -820,33 +820,6 @@ class Store:
                  for x in items if x.code)
             )
 
-    def sync_audited(self, now, factory, rows):
-        """仅给本机同厂同订单同条码补充接口证据，不解锁待核实批次。"""
-        if not factory:
-            raise ValueError("缺少工厂编号")
-        day = str(now.date())
-        seen = {}
-        for code, order, material, reason in self.db.execute(
-                "select code,order_no,material,reason from daily_seen where day=? and factory=?",
-                (day, factory)):
-            seen[code, order] = material, reason
-        for _, _, status, _, raw, _ in self.history(day, limit=-1):
-            record = json.loads(raw)
-            if record.get("factory") != factory or status == "演示":
-                continue
-            for x in record["items"]:
-                seen[x["code"], x["order"]] = x.get("material", ""), x.get("reason", "")
-        matches = []
-        for code, (trade, _, info, _) in rows.items():
-            order = str(trade.get("tid") or "")
-            no = str(info.get("batchNo") or "").strip()
-            if no and (code, order) in seen:
-                matches.append((day, factory, code, order, no, now.strftime("%H:%M:%S"), *seen[code, order]))
-        with self.db:
-            self.db.execute("delete from erp_audited where day=? and factory=?", (day, factory))
-            self.db.executemany("insert into erp_audited values(?,?,?,?,?,?,?,?)", matches)
-        return len(matches)
-
     def batch_overview(self, day, factory=None):
         snapshot = self.get("latest_batch_list", {})
         if snapshot.get("day") != day or (factory and snapshot.get("factory") != factory):

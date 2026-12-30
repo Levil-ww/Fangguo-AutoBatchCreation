@@ -13,13 +13,18 @@ function fangguoPage(cmd) {
     fail(msg);
   };
   const reviewEditor=()=>one(all(".el-date-editor").filter(e=>e.parentElement.innerText.includes("推单日期")),"请展开筛选区并选择推单日期");
-  function info(){
-    if(location.origin!=="https://fangguo.com"||location.pathname!=="/factory/usual/orderReview")fail("请返回方果订单审核页");
+  function sessionFactory(){
+    if(location.origin!=="https://fangguo.com"||!location.pathname.startsWith("/factory/"))fail("请返回方果订单审核页");
     const t=document.body.innerText;
     if(/密码登录|扫码登录|登录已失效/.test(t))fail("登录已失效");
     if(!t.includes("批次管理")||!t.includes("订单审核"))fail("审核页菜单未就绪");
     const factory=t.slice(0,300).match(/[（(]\s*(\d+)\s*[）)]/)?.[1];
     if(!factory)fail("无法确认工厂编号，请展开左侧菜单");
+    return factory;
+  }
+  function info(){
+    if(location.pathname!=="/factory/usual/orderReview")fail("请返回方果订单审核页");
+    const factory=sessionFactory();
     const editor=reviewEditor();
     const dates=all("input",editor).map(e=>e.value.trim());
     if(dates.length!==2||dates.some(s=>!/^20\d\d-\d\d-\d\d \d\d:\d\d:\d\d$/.test(s))||dates[0]>dates[1])fail("请先设置有效的推单日期范围");
@@ -649,7 +654,10 @@ function fangguoPage(cmd) {
   }
   // A status read needs no timers or second WebEngine round trip.
   if(cmd.op==="status"){
-    try{return info()}catch(e){return {error:e.message}}
+    try{
+      if(location.pathname!=="/factory/usual/orderReview")return {factory:sessionFactory(),reviewReady:false};
+      return info();
+    }catch(e){return {error:e.message}}
   }
   return run().catch(e=>({error:e.message}));
   async function batchList(){

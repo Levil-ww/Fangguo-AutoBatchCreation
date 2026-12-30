@@ -89,7 +89,12 @@ class Browser(QWebEngineView):
             if (url.scheme() == "https" and url.host() == "fangguo.com"
                     and url.path().rstrip("/").lower().endswith("/login")):
                 return error("登录已失效")
-            return error("请返回方果订单审核页")
+            if (cmd["op"] not in ("status", "reviewToday") or url.scheme() != "https"
+                    or url.host() != "fangguo.com" or not url.path().startswith("/factory/")):
+                return error("请返回方果订单审核页")
+            # Never initialize review dates on another business page.
+            cmd = dict(cmd, op="status")
+            rendering = False
         if not self.loaded:
             return error("审核页面加载中")
         if cmd["op"] == "factoryLookup":

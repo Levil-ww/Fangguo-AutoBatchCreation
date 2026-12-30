@@ -31,7 +31,7 @@ def replay(*args):
     w.store = Store(":memory:")
     w.erp = Replay(*args)
     try:
-        w.execute("morning", morning_rules(), 0, "", 60)
+        w.execute("morning", morning_rules(), 0, 60)
         result = []
         for status, data in w.store.db.execute("select status,details from history order by id"):
             assert status == "模拟"

@@ -1,60 +1,5 @@
-from datetime import datetime, timedelta
+from datetime import datetime
 from dataclasses import replace
-import httpx
-
-ENDPOINT = "https://open.fangguo.com/fgapp/openapi/factory/trade/page"
-
-
-def fetch(key, day, check, audited=False, stats=None, period=None):
-    if not key.isascii() or any(c.isspace() for c in key):
-        raise ValueError("只填写 Key，不要带 Bearer 前缀或空格")
-    start = day.replace(hour=0, minute=0, second=0, microsecond=0)
-    end = start + timedelta(days=1, milliseconds=-1)
-    if period is not None and not audited:
-        start, end = period
-    rows = {}
-    with httpx.Client(timeout=18, headers={"Authorization": "Bearer " + key}) as client:
-        for page in range(1, 501):
-            check()
-            res = client.post(
-                ENDPOINT,
-                json=dict(
-                    pageNo=page,
-                    pageSize=100,
-                    timeTypeQuery=5 if audited else 1,
-                    timeBegin=start.astimezone().isoformat(),
-                    timeEnd=end.astimezone().isoformat(),
-                ),
-            )
-            res.raise_for_status()
-            data = res.json()
-            if data.get("code") not in (0, 200) or not isinstance(
-                data.get("data"), list
-            ):
-                raise ValueError("订单接口返回异常，请检查 Key 和部门权限")
-            if stats is not None:
-                stats["orders"] = stats.get("orders", 0) + len(data["data"])
-            for t in data["data"]:
-                for line in t["tradeOrderItems"]:
-                    if stats is not None:
-                        stats["lines"] = stats.get("lines", 0) + 1
-                    infos = line.get("barcodeInfoList")
-                    if not infos:
-                        codes = line.get("barcode") or []
-                        infos = [
-                            dict(barcode=c)
-                            for c in (codes if isinstance(codes, list) else [codes])
-                        ]
-                    for info in infos:
-                        code = str(info.get("barcode") or "")
-                        if not code:
-                            continue
-                        if code in rows:
-                            raise ValueError("接口条码重复，请重新查询")
-                        rows[code] = (t, line, info, len(infos))
-            if len(data["data"]) < 100:
-                return rows
-    raise ValueError("超出查询页数限制")
 
 
 class MissingBarcodes(ValueError):
@@ -81,8 +26,8 @@ def enrich(items, rows, partners=None, batched=None):
     missing = codes.difference(rows)
     if missing:
         raise MissingBarcodes(
-            f"网页待审 {len(codes)} 码，接口共返回 {len(rows)} 码，未覆盖 {len(missing)} 码。"
-            "请核对 Key 所属工厂、授权部门、推单日期及订单同步情况。"
+            f"网页待审 {len(codes)} 码，工厂端共返回 {len(rows)} 码，未覆盖 {len(missing)} 码。"
+            "请核对登录工厂、推单日期及订单同步情况。"
         )
     out = []
     for x in items:

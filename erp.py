@@ -372,21 +372,11 @@ class ERP:
         ):
             raise ValueError("勾选明细或总数不符")
 
-    def submit(self, b, key=None):
+    def submit(self, b):
         self.check()
         self.p.get_by_role("button", name="审核并生成批次", exact=True).click(
             timeout=3500
         )
-        if key:
-            import api
-
-            self.p.wait_for_timeout(2000)
-            no = api.verify(b, api.fetch(key, datetime.now(), self.check, True))
-            self.text("批次管理").first.click()
-            self.p.get_by_placeholder("条码/批次号", exact=True).fill(no)
-            self.search()
-            self.text(no).first.wait_for()
-            return no
         msg = (
             self.p.get_by_text(re.compile(r"批次号[：: ]+\d+"))
             .filter(visible=True)

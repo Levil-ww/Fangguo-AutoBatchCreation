@@ -64,7 +64,7 @@ class DailyPlan:
         if self.day == now.date():
             return
         self.day = now.date()
-        mode, _, factory = self.boot
+        mode, factory = self.boot
         self.key = f'plan/{factory}/{int(bool(mode))}/{self.day}'
         self.records = self.store.get(self.key, {})
         self.retry = {}

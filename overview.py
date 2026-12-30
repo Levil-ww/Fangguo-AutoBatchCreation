@@ -49,7 +49,6 @@ class BatchTable(DataTable):
 
 class DayOverview(QWidget):
     """当日条码台账及本机与 ERP 合并后的批次列表。"""
-    sync_requested = Signal()
 
     def __init__(self, store):
         super().__init__()
@@ -73,7 +72,7 @@ class DayOverview(QWidget):
         self.mode.currentIndexChanged.connect(self.change_mode)
         bar.addWidget(self.mode)
         self.batch_sync = QPushButton("立即同步批次")
-        self.batch_sync.setToolTip("从方果 ERP 批次管理读取今日批次，无需 API Key")
+        self.batch_sync.setToolTip("从方果 ERP 批次管理读取今日批次")
         bar.addWidget(self.batch_sync)
         self.pull = QPushButton("开启自动拉图")
         bar.addWidget(self.pull)
@@ -81,10 +80,6 @@ class DayOverview(QWidget):
         layout.addWidget(self.pull_status)
         self.pull_status.hide()
         self.pull_counts = {}
-        self.sync = QPushButton("核对 ERP 已审单")
-        self.sync.setToolTip("只读匹配本厂今日订单和条码，不会解除待核实锁定")
-        self.sync.clicked.connect(self.sync_requested.emit)
-        bar.addWidget(self.sync)
         reload_button = QPushButton("刷新")
         reload_button.clicked.connect(self.reload)
         bar.addWidget(reload_button)
@@ -194,7 +189,6 @@ class DayOverview(QWidget):
         day = self.version[0]
         simulate = self.mode.currentIndex() == 1
         batches = self.mode.currentIndex() == 2
-        self.sync.setVisible(not simulate and not batches)
         self.batch_sync.setVisible(not simulate)
         self.pull.setVisible(batches)
         self.batch_table.setVisible(batches)
@@ -239,7 +233,7 @@ class DayOverview(QWidget):
             button.setText(f"{label}\n{number:,} 张")
         self.hint.setToolTip("本机今日查询和记录按工厂、条码去重。"
                              + ("模拟未提交，旧版无工厂信息的记录单列。" if simulate else
-                                "已核实含本机补录。ERP 已建批仅指接口匹配的其他条码，不能据此认定操作人。"))
+                                "已核实含本机补录。ERP 已建批仅指历史同步匹配的其他条码，不能据此认定操作人。"))
         self.render()
 
     def show_summary(self):

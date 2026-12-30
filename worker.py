@@ -143,7 +143,7 @@ def production_detail(found, selected, moved, waiting, blocked, merged, now, man
             reason = "整单件数未核齐"
         elif not x.ok and not (x.partial and x.order in merged):
             reason = "状态核对未通过"
-            details.append(f"条码 {x.code} · {x.exclusion or '接口核对未通过'}")
+            details.append(f"条码 {x.code} · {x.exclusion or '工厂端核对未通过'}")
         elif held_model(x, now):
             reason = "裁剪有图暂缓至 10:30"
         elif x.code in waiting:
@@ -199,14 +199,12 @@ class Worker(QThread):
     summary = Signal(str)
     display = Signal(str)
     session = Signal(str)
-    api_state = Signal(str)
+    check_state = Signal(str)
     done = Signal(bool)
     ask = Signal(str)
     quantities = Signal(object)
     recovery_done = Signal(bool, str)
     review_plan = Signal(object)
-    sync_ready = Signal(object, str)
-    audited_ready = Signal(str)
 
     def __init__(self, root):
         super().__init__()
@@ -257,28 +255,22 @@ class Worker(QThread):
     def progress(self, step):
         self.message.emit("› " + step)
 
-    def lookup(self, key, now, period=None):
-        stats = {"orders": 0, "lines": 0}
-        self.api_state.emit("查询中")
-        self.message.emit(
-            f"API · 推送日期 {str(period[0])+' 至 '+str(period[1]) if period else now.date()} · 本厂生产"
-        )
-        try:
-            rows = api.fetch(key, now, self.check, stats=stats, period=period)
-        except Exception:
-            self.api_state.emit("查询失败")
-            raise
-        self.api_state.emit(f"{stats['orders']} 单 / {len(rows)} 码")
-        self.message.emit(
-            f"API · {stats['orders']} 单，{stats['lines']} 条明细，{len(rows)} 个条码，其中 {sum(bool(i[2].get('batchNo')) for i in rows.values())} 个有批次号。"
-        )
-        if not stats["orders"]:
-            self.message.emit(
-                "API 返回空列表，请对照网页命中数核对 Key 所属工厂、授权部门及待审订单覆盖范围。"
-            )
-        elif not rows:
-            self.message.emit("接口有订单但未解析到条码，请检查条码字段。")
-        return rows
+    def remember_shops(self, data):
+        if data.get("error") or not data.get("shops"):
+            return
+        factory = self.erp.scope["factory"]
+        self.factory_id = factory
+        key = "shops:" + factory
+        previous = self.store.get(key, {})
+        self.store.put(key, {
+            "shops": list(dict.fromkeys(data["shops"] + previous.get("shops", []))),
+            "updated": datetime.now().strftime("%m-%d %H:%M"),
+        })
+        self.store.put("last_option_factory", factory)
+
+    def shop_catalog(self, store):
+        factory = self.factory_id or store.get("last_option_factory", "")
+        return factory, store.get("shops:" + factory, {})
 
     def remember(self, reason, materials, data):
         factory = self.erp.scope["factory"]
@@ -321,6 +313,7 @@ class Worker(QThread):
                     self.erp.login()
                     data = self.erp.call("shops")
                     self.erp.ensure_scope()
+                    self.remember_shops(data)
                 except Exception as ex:
                     data = {"error": str(ex)[:140]}
                 self.options_ready.emit(args[1], data)
@@ -338,14 +331,6 @@ class Worker(QThread):
                     data = {"error": str(ex)[:140]}
                 self.options_ready.emit(token, data)
                 continue
-            if args[0] == "audited":
-                _, scope, api_key = args
-                try:
-                    message = self.sync_audited(scope, api_key)
-                except Exception as ex:
-                    message = "同步失败 · " + str(ex).replace(api_key, "***")[:160]
-                self.audited_ready.emit(message)
-                continue
             if args[0] == "recover":
                 try:
                     result = self.recover(*args[1:])
@@ -353,13 +338,6 @@ class Worker(QThread):
                     self.recovery_done.emit(False, "未解锁 · " + str(ex)[:200])
                 else:
                     self.recovery_done.emit(True, result)
-                continue
-            if args[0] == "sync":
-                _, jobs, api_key = args
-                try:
-                    self.sync_batches(jobs, api_key)
-                except Exception as ex:
-                    self.sync_ready.emit([], str(ex)[:200])
                 continue
             try:
                 self.erp.stage = "启动任务"
@@ -416,59 +394,7 @@ class Worker(QThread):
         self.store.release_dissolved(record, ready)
         return f"已核对并解锁 {len(ready)} 个条码。请重新查询，不会自动提交。"
 
-    def sync_audited(self, scope, key):
-        now = datetime.now()
-        def check():
-            if self.closing.is_set() or self.stop.is_set() or datetime.now().date() != now.date():
-                raise InterruptedError("同步已中止或跨日，请重新查询")
-        def verify_scope():
-            current, _ = self.erp.inspect()
-            if (current["factory"], tuple(current["dates"])) != scope:
-                raise ConnectionLost("工厂或推单日期变化，取消同步")
-        verify_scope()
-        stats = {}
-        rows = api.fetch(key, now, check, audited=True, stats=stats)
-        batches = [str(info.get("batchNo") or "").strip() for _, _, info, _ in rows.values()]
-        batches = [no for no in batches if no]
-        verify_scope()
-        check()
-        matched = self.store.sync_audited(datetime.now(), scope[0], rows)
-        return (f"{now:%m-%d %H:%M} · 工厂 {scope[0]} · API 返回 {stats.get('orders', 0)} 单、{len(rows)} 个条码，"
-                f"有批次号 {len(batches)} 个条码（{len(set(batches))} 批），"
-                f"匹配本机今日记录 {matched} 个（含已核实）。待核实锁定保持不变。")
-
-    def sync_batches(self, jobs, key):
-        """按记录日期只读查询已审单，用同批条码反查 batchNo 并回填，不写订单状态。"""
-        def check_sync():
-            # 上轮停止标记只对建批有效。关闭程序时仍应停止分页查询。
-            if self.closing.is_set():
-                raise InterruptedError("窗口已关闭")
-
-        days = {}
-        for job, ts, codes in jobs:
-            days.setdefault(ts[:10], []).append((job, codes))
-        ready, notes = [], []
-        for day, group in days.items():
-            try:
-                rows = api.fetch(
-                    key, datetime.strptime(day, "%Y-%m-%d"), check_sync, audited=True
-                )
-            except InterruptedError:
-                raise
-            except Exception as ex:
-                notes.append(f"{day} 查询失败 · {str(ex)[:100]}")
-                continue
-            self.message.emit(f"同步批次号 · {day} 已审单 {len(rows)} 个条码")
-            for job, codes in group:
-                try:
-                    no = api.verify_codes(codes, rows)
-                except ValueError as ex:
-                    notes.append(f"记录 {job} · {ex}，未回填")
-                else:
-                    ready.append((job, no))
-        self.sync_ready.emit(ready, "；".join(notes))
-
-    def execute(self, action, rules, mode, key, urgent, factory=None, choose=False,
+    def execute(self, action, rules, mode, urgent, factory=None, choose=False,
                 morning_minimum=0, deadline="", scheduled=False, extra_preview=False, expected_scope=None):
         start = time.monotonic()
         self.confirm_seconds = 0
@@ -479,16 +405,16 @@ class Worker(QThread):
                 # 临时模拟可重复查看同一批条码，不消耗调度的去重记录。
                 previous, self._simulated = self._simulated, {}
                 try:
-                    return self._execute(action, rules, 0, key, urgent, factory, choose, 0, "", False)
+                    return self._execute(action, rules, 0, urgent, factory, choose, 0, "", False)
                 finally:
                     self._simulated = previous
-            return self._execute(action, rules, mode, key, urgent, factory, choose, morning_minimum, deadline, scheduled)
+            return self._execute(action, rules, mode, urgent, factory, choose, morning_minimum, deadline, scheduled)
         finally:
             if action in ("run", "morning", "node"):
                 elapsed = time.monotonic() - start
                 self.message.emit(f"本轮用时 {elapsed:.1f} 秒 · 等待人工 {self.confirm_seconds:.1f} 秒 · 其余 {elapsed-self.confirm_seconds:.1f} 秒")
 
-    def _execute(self, action, rules, mode, key, urgent, factory, choose, morning_minimum, deadline, scheduled):
+    def _execute(self, action, rules, mode, urgent, factory, choose, morning_minimum, deadline, scheduled):
         log = self.message.emit
         now = datetime.now()
         self.waiting_morning = False
@@ -509,31 +435,24 @@ class Worker(QThread):
                 log("请在软件内完成登录。软件会自动检测当前页面。")
             return
         if action == "test":
-            if not key:
-                self.erp.login()
-                self.erp.call("factoryLookup", kind="ready", values=[])
-                for rule in rules:
-                    if not rule.enabled:
-                        continue
-                    self.check()
-                    items = self.erp.query(rule, factory_lookup.FactoryRows())
-                    if items:
-                        held = sum(x.exclusion.startswith(factory_lookup.MISSING) for x in items)
-                        if held:
-                            self.api_state.emit(f"工厂端缺码，暂缓 {held} 张")
-                            log(f"只读测试 · {rule.label} · 缺码整单暂缓 {held} 张，未勾选或提交")
-                            return
-                        self.api_state.emit(f"工厂端已核对 {len(items)} 码")
-                        log(f"只读测试 · {rule.label} · 已核对 {len(items)} 码，状态及件数通过 {sum(x.ok for x in items)} 码，未勾选或提交")
+            self.erp.login()
+            self.erp.call("factoryLookup", kind="ready", values=[])
+            for rule in rules:
+                if not rule.enabled:
+                    continue
+                self.check()
+                items = self.erp.query(rule, factory_lookup.FactoryRows())
+                if items:
+                    held = sum(x.exclusion.startswith(factory_lookup.MISSING) for x in items)
+                    if held:
+                        self.check_state.emit(f"工厂端缺码，暂缓 {held} 张")
+                        log(f"只读测试 · {rule.label} · 缺码整单暂缓 {held} 张，未勾选或提交")
                         return
-                self.api_state.emit("无待审样本")
-                log("工厂端只读测试未找到待审样本，尚未验证订单查询")
-                return
-            self.lookup(
-                key,
-                now,
-                self.erp.inspect()[1] if "已登录" in self.refresh_session() else None,
-            )
+                    self.check_state.emit(f"工厂端已核对 {len(items)} 码")
+                    log(f"只读测试 · {rule.label} · 已核对 {len(items)} 码，状态及件数通过 {sum(x.ok for x in items)} 码，未勾选或提交")
+                    return
+            self.check_state.emit("无待审样本")
+            log("工厂端只读测试未找到待审样本，尚未验证订单查询")
             return
         if action == "node":
             mode = 0
@@ -541,9 +460,9 @@ class Worker(QThread):
         live = action != "demo"
         if live and mode and self.store.pending():
             raise ValueError("有待核实批次，请先到记录页处理")
-        use_factory = live and mode and not key
+        use_factory = live and mode
         if use_factory and not isinstance(self.erp, ConnectedERP):
-            raise ValueError("免 Key 核验需要内置工厂端登录")
+            raise ValueError("核验需要内置工厂端登录")
         period = None
         failed = 0
         self.unread_batches = 0
@@ -571,13 +490,11 @@ class Worker(QThread):
                     self.simulated.clear()
                 if action in ("node", "run"):
                     blocked.update(self.simulated)
-            rows = self.lookup(key, now, period) if key else None
+            rows = None
             if use_factory:
                 log("使用已登录工厂端查询订单和批次，正式提交前逐码核对")
-                self.api_state.emit("工厂网页登录核验")
+                self.check_state.emit("工厂网页登录核验")
                 rows = factory_lookup.FactoryRows()
-            if rows == {} and not mode:
-                log("接口无可用条码，本轮仅做网页模拟，张数未经接口核对。")
             results = {}
             rules = [x for x in rules if x.enabled]
             sources = rules.copy()
@@ -590,7 +507,7 @@ class Worker(QThread):
                 if isinstance(self.erp, ConnectedERP):
                     self.erp.partner_cache = {}
                     self.erp.preview_finished = None
-                current = self.lookup(key, now, period) if key else None
+                current = None
                 if use_factory:
                     current = factory_lookup.FactoryRows()
                 fresh = {}
@@ -677,26 +594,17 @@ class Worker(QThread):
                     )
                     self.remember_plan(now, items, production, notes, mode)
                     self.show_batch_plan(production, rules, results)
-                    self.process_batches(production, rules, mode, key, now, period, live)
+                    self.process_batches(production, rules, mode, now, period, live)
                     self.check()
                     items = []
                     log("早班生产处理结束，查询货架成品")
-                    if key:
-                        rows = self.lookup(key, now, period)
                 self.erp.counts = None
                 self.result.emit(i, None, "查询中", "")
                 log("查询 · " + r.label)
                 query_start = time.monotonic()
                 try:
                     if mode:
-                        try:
-                            found = self.erp.query(r, rows)
-                        except api.MissingBarcodes as missing:
-                            log(f"{missing} 正在按原推单日期复查接口和网页。")
-                            self.check()
-                            rows = self.lookup(key, now, period)
-                            self.check()
-                            found = self.erp.query(r, rows)
+                        found = self.erp.query(r, rows)
                     elif isinstance(self.erp, ConnectedERP):
                         found = self.erp.query(r, rows or None, preview=True)
                     else:
@@ -722,14 +630,12 @@ class Worker(QThread):
                         )
                     elif "张数" in str(ex) or "生产数量" in str(ex):
                         status = "张数待核实"
-                    elif "接口" in str(ex):
-                        status = "接口待核实"
                     self.result.emit(i, None, status, reason)
                     if (mode and not isinstance(ex, IncompleteList)) or isinstance(ex, (InterruptedError, ConnectionLost)):
                         raise
                     failed += 1
                     log("该规则跳过 · " + self.erp.diagnosis(ex))
-                    if "已登录" not in self.refresh_session():
+                    if "已登录" not in self.refresh_session() or not self.erp.observed_scope:
                         raise RuntimeError("请检查工厂端登录状态" if self.last_state == "待登录" else "请确认订单审核页和推单日期后重试")
                     continue
                 actual = r if r.grouped_finished else r.for_items(found)
@@ -745,7 +651,7 @@ class Worker(QThread):
                     log(f"10:30 前仅暂缓裁剪有图 {held} 张，同单其他条码继续核对")
                 for x in found:
                     if not x.ok:
-                        log(f"订单 {x.order} · 条码 {x.code} · {x.exclusion or '接口状态或整单件数未通过'}")
+                        log(f"订单 {x.order} · 条码 {x.code} · {x.exclusion or '工厂端状态或整单件数未通过'}")
                 results[i] = found
                 if r.grouped_finished:
                     self.finished_rows.emit(i, finished_display(r, found))
@@ -887,8 +793,7 @@ class Worker(QThread):
         )
         if any(x.deadline is None for x in items):
             log("部分订单无承诺时间，按推送时间排序。")
-        self.process_batches(remaining, rules, mode, key, now, period, live,
-                             preview_rows=rows if live and not mode and rows else None)
+        self.process_batches(remaining, rules, mode, now, period, live)
         self.plan_detail = f" · 计划 {len(batches)} 批 {sum(count(b) for _, b in batches)} 张" + gallery_note
         if conflicts:
             self.plan_detail += f" · 条码冲突暂缓 {len(conflicts)} 单"
@@ -981,7 +886,7 @@ class Worker(QThread):
             rows[n] = (name, counts, "核对中", old + " · " + note)
             self.finished_rows.emit(i, rows.copy())
 
-    def process_batches(self, batches, rules, mode, key, now, period, live, preview_rows=None):
+    def process_batches(self, batches, rules, mode, now, period, live):
         remaining = sum(count(b) for _, b in batches)
         for pos, (index, b) in enumerate(batches, 1):
             remaining -= count(b)
@@ -1010,7 +915,7 @@ class Worker(QThread):
                 # 原批复查一次。若仍有变化，仅允许缩批一次，并重新走完整核对。
                 for attempt in range(3):
                     try:
-                        outcome = self.process_one(index, active, rules, mode, key, now, period, live, preview_rows)
+                        outcome = self.process_one(index, active, rules, mode, now, period, live)
                         break
                     except OrderChanged as ex:
                         if attempt == 0:
@@ -1082,7 +987,7 @@ class Worker(QThread):
                 status = "示例" if not live else ("已模拟" if not mode else "已核实")
                 self.batch_status(b, status if len(active) == len(b) else status + " · 部分暂缓")
 
-    def process_one(self, index, b, rules, mode, key, now, period, live, preview_rows=None):
+    def process_one(self, index, b, rules, mode, now, period, live):
         log = self.message.emit
         if self.deadline and datetime.now() >= self.deadline:
             raise MorningEnded
@@ -1093,7 +998,7 @@ class Worker(QThread):
         if mode == 0:
             if live:
                 # 模拟也走完整勾选与排版，但绝不调用 submit（页面层另有 allowSubmit 硬闸）。
-                self.erp.prepare(r, b, preview_rows)
+                self.erp.prepare(r, b, None)
                 log("模拟已勾选条码并设置排版，未提交审核")
             try:
                 self.store.record(r, b, "模拟" if live else "演示", factory=self.factory_id if live else None)
@@ -1104,12 +1009,9 @@ class Worker(QThread):
                 self.simulated.update(x.code for x in b)
             return
         self.check()
-        if key:
-            rows = api.fetch(key, now, self.check, period=period)
-        else:
-            self.erp.ensure_scope()
-            self.erp.call("factoryLookup", kind="ready", values=[])
-            rows = factory_lookup.FactoryRows()
+        self.erp.ensure_scope()
+        self.erp.call("factoryLookup", kind="ready", values=[])
+        rows = factory_lookup.FactoryRows()
         until = (now + timedelta(days=1)).replace(hour=0, minute=0, second=0, microsecond=0)
         if not self.scheduled and r.morning and shift_action(now) == "morning":
             until = datetime.combine(now.date(), datetime.strptime(MORNING_END, "%H:%M").time())
@@ -1141,15 +1043,11 @@ class Worker(QThread):
                 if self.decision != "submit":
                     raise InterruptedError("取消本轮提交")
             started = time.monotonic()
-            if not key:
-                self.check_prepared(now, r)
-                fresh = factory_lookup.lookup(self.erp, (x.order for x in b),
-                                              {x.code:x.order for x in b if x.reason == "单件" and x.order_total == 1})
-                self.erp.ensure_scope()
-                api.recheck_selection(b, rows, fresh)
-            elif mode == 1:
-                fresh = api.fetch(key, now, lambda: self.check_prepared(now, r), period=period)
-                api.recheck_selection(b, rows, fresh)
+            self.check_prepared(now, r)
+            fresh = factory_lookup.lookup(self.erp, (x.order for x in b),
+                                          {x.code:x.order for x in b if x.reason == "单件" and x.order_total == 1})
+            self.erp.ensure_scope()
+            api.recheck_selection(b, rows, fresh)
             self.check_prepared(now, r)
             job = self.store.record(r, b, factory=self.factory_id)
         finally:
@@ -1162,7 +1060,7 @@ class Worker(QThread):
         checked = time.monotonic() - started
         started = time.monotonic()
         try:
-            no = self.erp.submit(b, key)
+            no = self.erp.submit(b)
         except NotSubmitted:
             self.store.finish(job, "")
             log("确认未点击审核，本批已解除锁定")

@@ -90,6 +90,7 @@ class ConnectedERP:
         self.layout_verified = lambda before, after: None
         self.state = "网页待确认"
         self.scope = None
+        self.observed_scope = None
         self.period = None
         self.factory_changed = lambda _: None
         self.remember = lambda *_: None
@@ -130,16 +131,25 @@ class ConnectedERP:
             raise ValueError(error)
         return answer
 
-    def inspect(self):
+    def inspect(self, *, session_only=False):
         for attempt in range(3):
             try:
                 reply = self.call("status")
                 break
             except ConnectionLost as exc:
+                self.observed_scope = None
                 if attempt == 2 or str(exc) not in ("审核页面加载中", "审核页菜单未就绪"):
                     raise
                 if self.closing.wait(0.5):
                     raise ConnectionLost("窗口已关闭") from exc
+        if reply.get("reviewReady") is False:
+            self.observed_scope = None
+            self.factory_changed(reply["factory"])
+            self.state = "已连接 · 已登录"
+            self.display(f"工厂 {reply['factory']}    ·    建批前请返回订单审核页")
+            if session_only:
+                return
+            raise ConnectionLost("请返回方果订单审核页")
         scope = {k: reply[k] for k in ("factory", "dates")}
         if hasattr(self, "factory_changed"):
             self.factory_changed(scope["factory"])
@@ -153,7 +163,7 @@ class ConnectedERP:
 
     def status(self):
         try:
-            self.inspect()
+            self.inspect(session_only=True)
         except ConnectionLost as exc:
             if str(exc) != "登录已失效":
                 self.state = "网页待确认"
@@ -370,7 +380,7 @@ class ConnectedERP:
             raise ValueError("未取消勾选")
         self.prepared = None
 
-    def submit(self, b, key):
+    def submit(self, b):
         try:
             self.check()
             if self.submit_until and datetime.now() >= self.submit_until:
@@ -397,13 +407,10 @@ class ConnectedERP:
         for attempt in range(5):
             time.sleep(2)
             try:
-                if not key:
-                    self.ensure_scope()
-                    number = factory_lookup.verify(self, b)
-                    self.ensure_scope()
-                    return number
-                rows = api.fetch(key, datetime.now(), self.check, True)
-                return api.verify(b, rows)
+                self.ensure_scope()
+                number = factory_lookup.verify(self, b)
+                self.ensure_scope()
+                return number
             except InterruptedError:
                 raise
             except Exception as ex:
