@@ -407,7 +407,7 @@ class Worker(QThread):
         ready = {x.code for x in found if (x.ok or x.partial) and expected.get(x.code) == x.order}
         if ready != expected.keys():
             raise ValueError(f"原批次 {len(expected)} 码，仅 {len(ready)} 码匹配待审订单，请检查推单日期和订单状态")
-        rows = factory_lookup.lookup(self.erp, expected.values())
+        rows = factory_lookup.lookup(self.erp, expected.values(), expected)
         for code, order in expected.items():
             if code not in rows or rows[code][0]["tid"] != order or not api.available(rows[code]):
                 raise ValueError(f"条码 {code} 缺失、归属改变、仍有批次或状态异常")
@@ -518,6 +518,11 @@ class Worker(QThread):
                     self.check()
                     items = self.erp.query(rule, factory_lookup.FactoryRows())
                     if items:
+                        held = sum(x.exclusion.startswith(factory_lookup.MISSING) for x in items)
+                        if held:
+                            self.api_state.emit(f"工厂端缺码，暂缓 {held} 张")
+                            log(f"只读测试 · {rule.label} · 缺码整单暂缓 {held} 张，未勾选或提交")
+                            return
                         self.api_state.emit(f"工厂端已核对 {len(items)} 码")
                         log(f"只读测试 · {rule.label} · 已核对 {len(items)} 码，状态及件数通过 {sum(x.ok for x in items)} 码，未勾选或提交")
                         return
@@ -603,6 +608,13 @@ class Worker(QThread):
             def reconcile_phase():
                 phase = {j:v for j,v in results.items() if j >= phase_start}
                 previous = {j:v for j,v in results.items() if j < phase_start}
+                missing = {x.order:x.exclusion for found in phase.values() for x in found
+                           if x.exclusion.startswith(factory_lookup.MISSING)}
+                if missing:
+                    self.held_orders.update(missing)
+                    for j, found in phase.items():
+                        phase[j] = [replace(x, ok=False, partial=False, exclusion=missing[x.order])
+                                    if x.order in missing else x for x in found]
                 conflicts.update(reconcile_barcodes(phase, sources, requery, log, previous, conflicts))
                 if action == "morning":
                     gallery.check_gallery(phase, gallery_root, log, self.check)
@@ -1131,7 +1143,8 @@ class Worker(QThread):
             started = time.monotonic()
             if not key:
                 self.check_prepared(now, r)
-                fresh = factory_lookup.lookup(self.erp, (x.order for x in b))
+                fresh = factory_lookup.lookup(self.erp, (x.order for x in b),
+                                              {x.code:x.order for x in b if x.reason == "单件" and x.order_total == 1})
                 self.erp.ensure_scope()
                 api.recheck_selection(b, rows, fresh)
             elif mode == 1:

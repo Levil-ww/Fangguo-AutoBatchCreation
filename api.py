@@ -147,7 +147,7 @@ def recheck_selection(batch, before, after):
     """等待人工确认期间，订单状态、件数或已建批情况变化时撤销。"""
     def state(row):
         trade, line, info, _ = row
-        return (str(trade.get("tid")), trade.get("num"), trade.get("cancelStatus"),
+        return (str(trade.get("tid")), trade.get("source_tid"), trade.get("num"), trade.get("cancelStatus"),
                 trade.get("dfStatus"), trade.get("lastLogisticsTime"), line.get("shipStatus"),
                 line.get("cancelStatus"), line.get("lockStatus"), line.get("refundStatus"),
                 info.get("batchNo"))

@@ -4,7 +4,7 @@ from unittest.mock import Mock, patch
 
 from connected import ConnectedERP
 from engine import Rule, Store
-from factory_lookup import read_orders
+from factory_lookup import check_orders, lookup, read_orders
 from worker import Worker
 
 
@@ -67,6 +67,91 @@ class FactoryFlow(TestCase):
         self.assertEqual([x for x in self.events if x not in ("status","query")],
                          ["orders","ready","orders","prepare","ask","orders","submit","code","batch"])
         self.assertEqual(self.w.verified_codes, {"C"})
+
+    def add_missing_order(self, *, during_prepare=False, recover=False):
+        def call(op, **kw):
+            if kw.get("kind") == "orders" and "U" in kw["values"]:
+                ids = kw["values"]
+                rows = [trade()] if "T" in ids else []
+                if ids == ["U"]:
+                    self.events.append("retry U")
+                if (during_prepare and "ready" not in self.events) or (recover and ids == ["U"]):
+                    rows.append(dict(trade(barcode="D"), tid="U"))
+                return dict(rows=rows)
+            result = self.call(op, **kw)
+            if op == "query":
+                result["rows"].append(dict(result["rows"][0], 订单号="U", 条码="D"))
+            return result
+        self.w.erp.call = call
+
+    def test_missing_in_plan(self):
+        self.add_missing_order()
+        self.execute()
+        self.assertIn("retry U", self.events)
+        self.assertEqual(self.w.verified_codes, {"C"})
+        note, = self.w.store.db.execute("select note from daily_seen where code='D'").fetchone()
+        self.assertIn("缺少", note)
+
+    def test_merged_single_through_confirmation_and_verification(self):
+        merged = "123&456"
+        self.detail[0]["tid"] = "456"
+        def call(op, **kw):
+            if kw.get("kind") == "orders":
+                if kw["values"] == [merged]:
+                    return dict(rows=[])
+                self.assertEqual(kw["values"], ["123", "456"])
+                return dict(rows=[dict(trade(), tid="456")])
+            result = self.call(op, **kw)
+            if op == "query":
+                result["rows"][0]["订单号"] = merged
+            return result
+        self.w.erp.call = call
+        self.execute()
+        self.assertEqual(self.w.verified_codes, {"C"})
+        self.assertEqual(self.events.count("submit"), 1)
+        self.assertEqual(self.w.store.db.execute("select order_no from daily_seen").fetchone()[0], merged)
+
+    def test_missing_during_prepare(self):
+        self.add_missing_order(during_prepare=True)
+        self.execute()
+        self.assertIn("U", self.w.held_orders)
+        self.assertEqual(self.events.count("ask"), 1)
+        self.assertEqual(self.w.verified_codes, {"C"})
+
+    def test_retry_recovers(self):
+        self.add_missing_order(recover=True)
+        states = []
+        self.w.api_state.connect(states.append)
+        self.w.execute("test", [Rule(node=True)], 1, "", 60)
+        self.assertIn("工厂端已核对 2 码", states)
+        self.assertEqual(self.events.count("retry U"), 1)
+
+    def test_incomplete_snapshots_cannot_be_combined(self):
+        erp = Mock()
+        erp.call.side_effect = [dict(rows=[trade()]), dict(rows=[trade(barcode="D")])]
+        rows = {}
+        held = check_orders(erp, [Mock(order="T", code=c) for c in ("C", "D")], rows)
+        self.assertIn("C", held["T"])
+        self.assertEqual(set(rows), {"D"})
+
+    def test_merged_single_requires_matching_code_order_and_quantity(self):
+        for row in (dict(trade(), tid="999"), dict(trade(barcode="X"), tid="123"),
+                    dict(trade(num=2, barcode="C,D"), tid="456")):
+            with self.subTest(row=row):
+                erp = Mock()
+                erp.call.side_effect = [dict(rows=[]), dict(rows=[row])]
+                self.assertNotIn("C", lookup(erp, ["123&456"], {"C":"123&456"}))
+
+    def test_all_missing_never_selects(self):
+        def call(op, **kw):
+            if kw.get("kind") == "orders":
+                return dict(rows=[])
+            return self.call(op, **kw)
+        self.w.erp.call = call
+        self.execute()
+        self.assertNotIn("prepare", self.events)
+        self.assertNotIn("ask", self.events)
+        self.assertNotIn("submit", self.events)
 
     def test_manual_plan_before_selection(self):
         def choose(payload):

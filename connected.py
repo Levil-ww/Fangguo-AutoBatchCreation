@@ -273,15 +273,14 @@ class ConnectedERP:
             self.empty_reason = reply.get("note", "")
             self.counts = (len({d["订单号"] for d in data}), len({d["条码"] for d in data}))
         if isinstance(api_rows, factory_lookup.FactoryRows):
-            current = factory_lookup.lookup(self, (d["订单号"] for d in data))
-            self.ensure_scope()
-            api_rows.clear()
-            api_rows.update(current)
-            missing = {d["条码"].strip() for d in data}.difference(current)
-            if missing:
-                raise ValueError(f"工厂端订单查询缺少 {len(missing)} 个条码，请检查推送日期、部门及订单状态")
-            self.report(f"工厂端订单查询已覆盖 {self.counts[1]} 个网页条码")
-        items = parse(data, r.reason, api_rows, partners, batched)
+            items = parse(data, r.reason, None, partners, batched)
+            held = factory_lookup.check_orders(self, items, api_rows)
+            checked = api.enrich((x for x in items if x.order not in held), api_rows, partners, batched)
+            by_code = {x.code: x for x in checked}
+            items = [replace(x, ok=False, partial=False, exclusion=held[x.order])
+                     if x.order in held else by_code[x.code] for x in items]
+        else:
+            items = parse(data, r.reason, api_rows, partners, batched)
         if r.reason == "成品" and api_rows is None and any(
             not x.ok and "本筛选命中" not in x.exclusion for x in items
         ):
@@ -315,7 +314,8 @@ class ConnectedERP:
                 self.report(f"独立批 · {spec['name']} · 命中 {hits} 张")
             required = {spec["material"] for spec in r.active_splits if spec["words"]}
             items = [replace(x, ok=False, partial=False, exclusion="商品编码缺失，无法判断独立批")
-                     if x.material in required and not x.product_code else x for x in items]
+                     if x.material in required and not x.product_code and not x.exclusion.startswith(factory_lookup.MISSING)
+                     else x for x in items]
         missing_codes = sum(not x.product_code for x in items)
         if missing_codes:
             self.report(f"{missing_codes} 张未读到商品编码，且材质、颜色、型号、图号未齐，明细显示 —")
