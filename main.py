@@ -238,7 +238,6 @@ class Window(QWidget):
         self.batch_last = datetime.min
         self.overview.mode.setCurrentIndex(2)
         self.overview.batch_sync.clicked.connect(lambda: self.sync_batch_list(True))
-        self.overview.timer.timeout.connect(self.sync_batch_list)
         self.overview.mode.currentIndexChanged.connect(lambda _: self.sync_batch_list())
         self.factory = page("方果 ERP")
         row(
@@ -333,6 +332,7 @@ class Window(QWidget):
         )
         self.timer = QTimer(self)
         self.timer.timeout.connect(self.tick)
+        self.timer.timeout.connect(self.sync_batch_list)
         self.timer.start(1000)
 
     def build_settings(self, home):
@@ -1100,12 +1100,9 @@ class Window(QWidget):
         self.history()
 
     def sync_batch_list(self, manual=False):
-        if not self.pulls.enabled and self.tabs.currentWidget() is not self.overview:
-            return
-        if not self.pulls.enabled and self.overview.mode.currentIndex() != 2:
-            if manual:
-                self.batch_last = datetime.min
-                self.overview.mode.setCurrentIndex(2)
+        if manual and not self.pulls.enabled and self.overview.mode.currentIndex() != 2:
+            self.batch_last = datetime.min
+            self.overview.mode.setCurrentIndex(2)
             return
         now = datetime.now()
         day = str(now.date())
@@ -1127,7 +1124,8 @@ class Window(QWidget):
         check_in_background = self.pulls.enabled and "网页待确认" in state
         if not self.browser or not factory or ("已登录" not in state and not check_in_background):
             self.overview.batch_notice = "等待订单审核页确认登录。若持续等待，请在方果 ERP 点「返回订单审核」。"
-            self.overview.check_refresh()
+            if self.overview.isVisible():
+                self.overview.check_refresh()
             return
         self.batch_running = True
         self.overview.batch_sync.setEnabled(False)

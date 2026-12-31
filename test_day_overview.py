@@ -78,6 +78,46 @@ class DailyChecks(TestCase):
         self.assertEqual([r[1] for r in self.db.overview(self.day,True)],["已模拟"])
         self.assertFalse(self.db.overview("2020-01-01",False))
 
+    def test_batch_sync_runs_without_opening_overview(self):
+        from tempfile import TemporaryDirectory
+        from pathlib import Path
+        from main import Window, QApplication
+        app = QApplication.instance() or QApplication([])
+        with TemporaryDirectory() as folder:
+            w = Window(Path(folder))
+            try:
+                w.browser = Mock()
+                w.worker.factory_id = "123"
+                sync = w.browser.factory_views.sync_batches
+                home = w.tabs.currentWidget()
+                self.assertIsNot(home, w.overview)
+                self.assertTrue(w.timer.isActive())
+                w.webstate.setText("待登录")
+                w.timer.timeout.emit()
+                sync.assert_not_called()
+                w.webstate.setText("已登录")
+                w.timer.timeout.emit()
+                w.timer.timeout.emit()
+                sync.assert_called_once()
+                sync.call_args.args[2](dict(factory="123", rows=[dict(no="Q1", time="08:00:00")]))
+                self.assertEqual(w.overview.orders, ["Q1"])
+                self.assertIs(w.tabs.currentWidget(), home)
+                w.tabs.setCurrentWidget(w.overview)
+                w.overview.mode.setCurrentIndex(0)
+                w.tabs.setCurrentWidget(home)
+                w.timer.timeout.emit()
+                sync.assert_called_once()
+                w.batch_last -= timedelta(minutes=10)
+                w.timer.timeout.emit()
+                self.assertEqual(sync.call_count, 2)
+                sync.call_args.args[2](dict(factory="123", rows=[dict(no="Q2", time="08:10:00")]))
+                self.assertEqual(w.store.batch_overview(self.day)[1][0][2], "Q2")
+                self.assertEqual(w.overview.mode.currentIndex(), 0)
+                self.assertIs(w.tabs.currentWidget(), home)
+            finally:
+                w.close()
+                w.store.db.close()
+
     def test_auto_batch_sync_preserves_review_and_snapshot(self):
         from tempfile import TemporaryDirectory
         from pathlib import Path
