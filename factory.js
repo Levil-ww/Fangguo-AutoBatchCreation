@@ -363,22 +363,38 @@ function fangguoPage(cmd) {
         await wait(()=>nodes(1).length && (parent.classList.contains("in-active-path") ||
           parent.getAttribute("aria-expanded")==="true" || parent.classList.contains("is-active")),
           "未确认店铺平台 "+platform);
-        await sleep(250);
-        for(const child of nodes(1)){
-          const path=platform+"/"+name(child);
-          paths.push(path);
-          if(listing||!wanted.has(path))continue;
-          const check=child.querySelector(".el-checkbox");
-          if(!check||check.classList.contains("is-disabled"))fail("无法选择店铺 "+path);
-          changed=true;
-          click(check);
-          await wait(()=>check.checked||check.classList.contains("is-checked")||check.querySelector("input")?.checked,
-                     "店铺未选中 "+path);
-          wanted.delete(path);
+        await sleep(350);
+        // 虚拟菜单会复用行。每次切换平台都从顶部开始，并在滚动后重新读取。
+        const menu=menus()[1];
+        const scroll=[menu,...all("*",menu)].find(e=>e.clientHeight &&
+          e.scrollHeight>e.clientHeight+1 && /auto|scroll/.test(getComputedStyle(e).overflowY));
+        if(scroll && scroll.scrollTop){scroll.scrollTop=0;await sleep(150)}
+        for(;;){
+          guard();
+          if(menus()[1]!==menu || !nodes(1).length)fail("店铺菜单已变化，请重新同步 "+platform);
+          for(const child of nodes(1)){
+            const path=platform+"/"+name(child);
+            paths.push(path);
+            if(listing||!wanted.has(path))continue;
+            const check=child.querySelector(".el-checkbox");
+            if(!check||check.classList.contains("is-disabled"))fail("无法选择店铺 "+path);
+            changed=true;
+            click(check);
+            await wait(()=>check.checked||check.classList.contains("is-checked")||check.querySelector("input")?.checked,
+                       "店铺未选中 "+path);
+            wanted.delete(path);
+          }
+          if(!scroll || (!listing && ![...wanted].some(p=>p.startsWith(platform+"/"))))break;
+          const top=scroll.scrollTop;
+          if(top+scroll.clientHeight>=scroll.scrollHeight-1)break;
+          scroll.scrollTop+=Math.max(1,Math.floor(scroll.clientHeight*0.8));
+          await sleep(150);
+          if(scroll.scrollTop<=top)fail("店铺列表未滚动，请重新同步 "+platform);
         }
       }
       if(listing)return {shops:[...new Set(paths)]};
-      if(wanted.size||!changed||!tags().length)fail("店铺筛选未确认，请同步店铺后重试 "+[...wanted].join("、"));
+      if(wanted.size)fail("网页未找到店铺 "+[...wanted].join("、")+"，请在建批规则 → 独立批规则中同步并核对店名");
+      await wait(()=>changed&&tags().length,"店铺已点击但未确认选中，请检查店铺筛选");
       close();
       searched=true;
       await search();

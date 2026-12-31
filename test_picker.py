@@ -32,6 +32,7 @@ class TestPicker(unittest.TestCase):
             parent.worker.factory_id = "B"
             self.assertEqual(parent.worker.shop_catalog(parent.store), ("B", {}))
             parent.worker.factory_id = ""
+            self.assertEqual(parent.worker.shop_catalog(parent.store)[1]["shops"], ["淘宝/乙", "京东/丙"])
             settings = dict(name="测试", material="双面格", enabled=True, shops="淘宝/甲", words="")
             observed = []
 
@@ -39,6 +40,7 @@ class TestPicker(unittest.TestCase):
                 dialog = app.activeModalWidget()
                 listing = dialog.findChild(QListWidget)
                 observed.extend(listing.item(i).text() for i in range(listing.count()))
+                observed.append("未找到" in listing.item(0).toolTip())
                 search = next(w for w in dialog.findChildren(QLineEdit) if "搜索" in w.placeholderText())
                 search.setText("京东")
                 if listing.count() == 3 and listing.item(0).isHidden():
@@ -48,7 +50,7 @@ class TestPicker(unittest.TestCase):
             QTimer.singleShot(0, edit)
             Window.edit_split(parent, parent, settings, set())
             parent.store.db.close()
-            self.assertEqual(observed, ["淘宝/甲", "淘宝/乙", "京东/丙"])
+            self.assertEqual(observed, ["淘宝/甲", "淘宝/乙", "京东/丙", True])
             self.assertEqual(settings["shops"], "淘宝/甲,京东/丙")
 
     def test_picker(self):

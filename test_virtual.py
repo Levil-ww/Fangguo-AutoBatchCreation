@@ -77,6 +77,22 @@ class VirtualRows(TestCase):
                              dict(codes=["B"]))
             self.assertFalse(page.is_checked("#choice"))
             self.assertEqual(page.locator(".virtual-table-row-tr").count(), 2)
+            # 店铺菜单滚动时复用同一行，目标店铺不在首屏。
+            page.evaluate("""()=>{
+              const menu=document.querySelectorAll('.el-cascader-menu')[1];
+              const label=menu.querySelector('.el-cascader-node__label');
+              menu.style='height:40px;overflow-y:auto';
+              menu.firstElementChild.style.height='80px';
+              menu.onscroll=()=>label.textContent=menu.scrollTop>=35?'黑白之恋旗舰店':'甲店';
+              menu.onscroll();
+            }""")
+            self.assertEqual(page.evaluate(js, dict(op="shops")), dict(shops=["淘宝/甲店", *paths]))
+            page.evaluate("document.querySelectorAll('.el-cascader-menu')[1].scrollTop=0")
+            self.assertEqual(page.evaluate(js, dict(op="matchShops", shops=paths, baseline=baseline)),
+                             dict(codes=["B"]))
+            self.assertFalse(page.is_checked("#choice"))
+            self.assertIn("未找到", page.evaluate(js, dict(op="matchShops", shops=["淘宝/不存在"],
+                                                        baseline=baseline))["error"])
             browser.close()
 
     def test_blank_second_row_after_query(self):

@@ -264,9 +264,8 @@ class Worker(QThread):
         factory = self.erp.scope["factory"]
         self.factory_id = factory
         key = "shops:" + factory
-        previous = self.store.get(key, {})
         self.store.put(key, {
-            "shops": list(dict.fromkeys(data["shops"] + previous.get("shops", []))),
+            "shops": list(dict.fromkeys(data["shops"])),
             "updated": datetime.now().strftime("%m-%d %H:%M"),
         })
         self.store.put("last_option_factory", factory)

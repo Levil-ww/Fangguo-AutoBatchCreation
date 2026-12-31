@@ -690,17 +690,22 @@ class Window(QWidget):
         def populate(chosen):
             factory, catalog = self.worker.shop_catalog(self.store)
             available = catalog.get("shops", [])
+            missing = [path for path in chosen if path not in available] if available else []
             shops.blockSignals(True)
             shops.clear()
             for path in dict.fromkeys(chosen + available):
                 item = QListWidgetItem(path, shops)
                 item.setToolTip(path)
+                if path in missing:
+                    item.setForeground(QColor("#b42318"))
+                    item.setToolTip(path + " · 本地同步列表未找到，请同步后核对平台和店名")
                 item.setCheckState(Qt.Checked if path in chosen else Qt.Unchecked)
             shops.blockSignals(False)
             filter_shops()
             update_count()
             note.setText(
                 f"工厂 {factory} · 本地店铺更新于 {catalog['updated']}"
+                + (" · 红色店铺未在同步列表中找到，请核对或重新选择" if missing else "")
                 if available else "登录方果订单审核页，展开筛选区后可同步店铺。"
             )
 
