@@ -8,12 +8,15 @@ from image_pull import eligible, inspect_tool, submit
 
 class PullQueue:
     """Only the UI thread writes state. Persist the in-flight batch before sending Enter."""
+    refresh_interval = timedelta(minutes=1)
+
     def __init__(self, window):
         self.window = proxy(window)
         self.view = window.overview
         self.store = window.store
         self.pool = ThreadPoolExecutor(max_workers=1)
         self.future = self.active = None
+        self.sync_consumed = True
         self.enabled = self.ready = False
         self.timer = QTimer(window)
         self.timer.timeout.connect(self.tick)
@@ -87,7 +90,8 @@ class PullQueue:
         if QMessageBox.question(self.view, "开启今日自动拉图",
                 f"{target[1]}\n保存主路径  {target[2]}\n工厂 {self.factory} · {self.day}\n"
                 "请确认账号匹配、工具空闲且无人手动扫码。将处理今天所有套图齐全的生产批次，"
-                "包含人工批次，不受列表筛选限制。已有足量图片的目录会跳过。切换页面后继续运行。是否开启？",
+                "包含人工批次，不受列表筛选限制。检测到部分或全部印刷的批次，补图后也会跳过。"
+                "已有足量图片的目录会跳过。切换页面后继续运行。是否开启？",
                 QMessageBox.Yes | QMessageBox.No, QMessageBox.No) != QMessageBox.Yes:
             return self.stop("未开启自动拉图")
         self.enabled = True
@@ -113,7 +117,7 @@ class PullQueue:
         try:
             if self.enabled and (self.factory != self.window.worker.factory_id or self.day != str(datetime.now().date())):
                 return self.stop("日期或工厂已变更，请重新开启自动拉图")
-            if self.enabled and self.active and self.window.progress_last <= datetime.now() - timedelta(minutes=10):
+            if self.enabled and self.active and self.window.batch_last <= datetime.now() - self.refresh_interval:
                 self.window.sync_batch_list()
             if self.future:
                 if not self.future.done():
@@ -133,7 +137,7 @@ class PullQueue:
             self.stop(f"自动拉图暂停 · {current} · {ex}")
 
     def can_advance(self):
-        if not self.ready or self.window.batch_running:
+        if not self.enabled or not self.ready or self.window.batch_running:
             return False
         state = self.window.webstate.text()
         if "已登录" in state:
@@ -141,7 +145,10 @@ class PullQueue:
         # The order review tab may be unavailable while the independent
         # batch page still confirms the same factory and today's progress.
         return ("网页待确认" in state and self.factory == self.window.worker.factory_id
-                and timedelta() <= datetime.now() - self.window.progress_last < timedelta(minutes=10))
+                and timedelta() <= datetime.now() - self.window.batch_last < self.refresh_interval)
+
+    def fresh_sync(self):
+        return timedelta() <= datetime.now() - self.window.batch_last < timedelta(seconds=10)
 
     def advance(self):
         if not self.can_advance():
@@ -153,6 +160,12 @@ class PullQueue:
             no = row["no"]
             if no in self.records:
                 continue
+            # A full ERP query can authorize at most one scan, including the startup query.
+            if self.sync_consumed or not self.fresh_sync():
+                self.status(f"自动拉图 · 正在复核 {no} 的总数、套图和印刷")
+                self.window.sync_batch_list(True)
+                return
+            self.sync_consumed = True
             self.row = row
             self.run(inspect_tool, self.prepare, None, self.target, no)
             return
@@ -161,7 +174,7 @@ class PullQueue:
     def prepare(self, result):
         count, offset = result
         no, total = self.row["no"], self.row["total"]
-        if not self.can_advance():
+        if not self.can_advance() or not self.sync_consumed or not self.fresh_sync():
             return
         if self.row not in self.store.get("latest_batch_list", {}).get("rows", []):
             return
@@ -184,6 +197,7 @@ class PullQueue:
         no, total = self.active["no"], self.active["total"]
         self.record(no, ("已完成" if ok else "拉图中") + f" {count}/{total}")
         if ok:
+            self.sync_consumed = True
             self.store.put("pull_active", None)
             self.active = None
             if not self.enabled:

@@ -741,7 +741,7 @@ function fangguoPage(cmd) {
       check();
       const root=grid(),scroll=root.matches(".vue-recycle-scroller")?root:root.querySelector(".vue-recycle-scroller,.el-table-v2__body .el-vl__window");
       const h=all(".virtual-table-row-th .virtual-table-row-td,thead th,.el-table-v2__header-cell",root).map(clean);
-      const cols=["序号","合批次时间","批次号","套图"].map(k=>one(h.flatMap((v,i)=>v===k?[i]:[]),"请显示列："+k));
+      const cols=["序号","合批次时间","批次号","套图","印刷"].map(k=>one(h.flatMap((v,i)=>v===k?[i]:[]),"请显示列："+k));
       const scheme=h.indexOf("审核方案"), category=h.indexOf("类别"), kind=h.indexOf("单多件");
       const labels=cell=>{
         if(!cell)return "";
@@ -756,12 +756,15 @@ function fangguoPage(cmd) {
         check();
         if(total()!==n||busy()||(active()&&active()!==page))fail("批次列表发生变化，请重新搜索");
         for(const row of all(".virtual-table-row-tr,tbody tr,.el-table-v2__row",root)){
-          const [seq,stamp,no,progress]=cols.map(i=>clean(row.children[i]));
+          const [seq,stamp,no,progress,printing]=cols.map(i=>clean(row.children[i]));
           if(!seq&&!stamp)continue;
           const count=progress.match(/^(\d+)\/(\d+)$/);
           if(!/^\d+$/.test(seq)||!stamp.startsWith(cmd.day)||!no||!count||Number(count[1])>Number(count[2]))
             fail("批次数据不完整或日期不符，请核对套图列和查询日期");
-          const item={no,time:stamp.slice(10),mapped:Number(count[1]),total:Number(count[2]),
+          const printed=printing.match(/^(\d+)\/(\d+)$/);
+          if(!printed||Number(printed[2])!==Number(count[2])||Number(printed[1])>Number(printed[2]))
+            fail("批次 "+no+" 印刷数量异常，请核对印刷列和套图总数");
+          const item={no,time:stamp.slice(10),mapped:Number(count[1]),total:Number(count[2]),printed:Number(printed[1]),
             scheme:clean(row.children[scheme]),category:labels(row.children[category]),
             kind:labels(row.children[kind])};
           if(result.has(no)&&JSON.stringify(result.get(no))!==JSON.stringify(item))fail("批次内容变化，请重查");

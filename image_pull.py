@@ -5,30 +5,38 @@ import re
 import uuid
 
 
-def pull_label(scheme, progress):
+def pull_label(scheme, progress, row):
+    if row.get("printed") or row.get("previously_printed"):
+        return "已印刷，跳过"
     if not progress or not scheme:
         return "待同步"
     if not re.fullmatch(r"(?:UV[:：])?生产", scheme.replace(" ", "")):
         return "不参与"
+    if row.get("printed") is None:
+        return "待同步印刷"
     done, total = progress
     return "可拉图" if done == total and total > 0 else "待套图"
 
 
 def eligible(rows):
-    return sorted((r for r in rows if pull_label(r.get("scheme", ""), (r.get("mapped"), r.get("total", 0))) == "可拉图"),
-                  key=lambda r: (r["time"], r["no"]))
+    ready = [r for r in rows
+             if pull_label(r.get("scheme"), (r.get("mapped"), r.get("total", 0)), r) == "可拉图"]
+    return sorted(ready, key=lambda r: (r["time"], r["no"]))
 
 
-def update_progress(old, data, stamp):
-    fresh = {x["no"]: x for x in data["rows"]}
-    rows = []
-    for row in old["rows"]:
-        match = fresh.get(row["no"])
-        if match and match["time"] == row["time"]:
-            rows.append(match)
-        else:
-            rows.append({k:v for k,v in row.items() if k not in ("mapped","total")})
-    return dict(old, rows=rows, progress_at=stamp)
+def remember_printed(store, day, data):
+    # Preserve the ERP count separately from the permanent skip decision.
+    key = f"printed:{day}:{data['factory']}"
+    history = set(store.get(key, []))
+    before = len(history)
+    for row in data["rows"]:
+        no = row["no"]
+        if row.get("printed"):
+            history.add(no)
+        elif no in history:
+            row["previously_printed"] = True
+    if len(history) != before:
+        store.put(key, sorted(history))
 
 
 def images(root, no):

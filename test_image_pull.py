@@ -5,15 +5,16 @@ from unittest import TestCase
 from unittest.mock import Mock, patch
 
 from engine import Store
-from image_pull import completed, eligible, images, inspect_tool
+from image_pull import completed, eligible, images, inspect_tool, remember_printed
 from pull_queue import PullQueue
 
 
 class PullTests(TestCase):
     def test_eligibility(self):
-        rows = [dict(no=str(i), scheme="UV:生产", time=str(9-i), mapped=d, total=t)
+        rows = [dict(no=str(i), scheme="UV:生产", time=str(9-i), mapped=d, total=t, printed=0)
                 for i,(d,t) in enumerate([(36,39),(72,72),(36,36),(0,0),(40,39)])]
-        rows.extend([dict(rows[2],scheme="UV:货架成品"),dict(no="9",scheme="生产",qty=72)])
+        rows.extend([dict(rows[2],scheme="UV:货架成品"),dict(no="9",scheme="生产",qty=72),
+                     dict(rows[2],printed=None),dict(rows[2],printed=1),dict(rows[2],printed=36)])
         self.assertEqual([r["no"] for r in eligible(rows)], ["2","1"])
 
     def test_scan_hidden_edit(self):
@@ -75,7 +76,8 @@ class PullTests(TestCase):
     def make_queue(self):
         q = PullQueue.__new__(PullQueue)
         q.window = Mock(batch_running=False)
-        q.window.progress_last = datetime.now()
+        q.window.batch_last = datetime.now()
+        q.sync_consumed = False
         q.window.webstate.text.return_value = "已登录"
         q.window.worker.factory_id = q.factory = "123"
         q.day = str(datetime.now().date())
@@ -89,9 +91,66 @@ class PullTests(TestCase):
         q.target = [1,"test","path"]
         q.timer = Mock()
         q.run = Mock()
-        rows = [dict(no=no,scheme="UV:生产",mapped=36,total=36,time=no) for no in ["1","2"]]
+        rows = [dict(no=no,scheme="UV:生产",mapped=36,total=36,time=no,printed=0) for no in ["1","2"]]
         q.store.put("latest_batch_list",dict(factory=q.factory,day=q.day,rows=rows))
         return q
+
+    def test_printed_before_mapping_complete(self):
+        q = self.make_queue()
+        rows = [dict(no=no, scheme="UV:生产", mapped=n, total=n+1, printed=n, time=no)
+                for no,n in [("26123118",48), ("26123120",68)]]
+        data = dict(factory=q.factory, day=q.day, rows=rows)
+        remember_printed(q.store, q.day, data)
+        complete = dict(data, rows=[dict(r, mapped=r["total"], printed=0) for r in rows])
+        other = dict(complete, factory="456", rows=[dict(r) for r in complete["rows"]])
+        remember_printed(q.store, q.day, other)
+        self.assertEqual(len(eligible(other["rows"])), 2)
+        remember_printed(q.store, q.day, complete)
+        for snapshot in (data, complete):
+            q.store.put("latest_batch_list", snapshot)
+            q.advance()
+            q.run.assert_not_called()
+
+    def test_printed_while_checking_directory(self):
+        q = self.make_queue()
+        q.advance()
+        snapshot = q.store.get("latest_batch_list", {})
+        snapshot["rows"][0]["printed"] = 1
+        q.store.put("latest_batch_list", snapshot)
+        q.prepare((None, 100))
+        self.assertIsNone(q.active)
+        q.sync_consumed = False
+        q.advance()
+        self.assertEqual(q.row["no"], "2")
+
+    def test_recheck_after_void(self):
+        for mapped, printed in [(47,47), (47,0), (48,0)]:
+            q = self.make_queue()
+            row = dict(no="26123118", time="10:31:06", scheme="生产", mapped=49, total=49, printed=0)
+            snapshot = dict(factory=q.factory, day=q.day, rows=[row])
+            q.store.put("latest_batch_list", snapshot)
+            q.window.batch_last -= timedelta(seconds=11)
+            q.advance()
+            q.window.sync_batch_list.assert_called_once_with(True)
+            q.run.assert_not_called()
+            row.update(mapped=mapped, total=48, printed=printed)
+            q.store.put("latest_batch_list", snapshot)
+            q.window.batch_last = datetime.now()
+            q.advance()
+            if mapped == 48:
+                q.prepare((None, 100))
+                self.assertEqual(q.active["total"], 48)
+            else:
+                q.run.assert_not_called()
+
+    def test_expired_during_directory_check(self):
+        q = self.make_queue()
+        q.advance()
+        q.window.batch_last -= timedelta(seconds=11)
+        q.prepare((None, 100))
+        self.assertIsNone(q.active)
+        q.advance()
+        q.window.sync_batch_list.assert_called_once_with(True)
 
     def test_close_tracks_only_submitted_batch(self):
         from concurrent.futures import Future
@@ -136,9 +195,9 @@ class PullTests(TestCase):
         q.tick()
         self.assertEqual(q.run.call_args.args[1],q.progress)
         q.window.webstate.text.return_value = "网页 · 网页待确认"
-        q.window.progress_last = datetime.now() - timedelta(minutes=11)
+        q.window.batch_last = datetime.now() - timedelta(minutes=11)
         self.assertFalse(q.can_advance())
-        q.window.progress_last = datetime.now()
+        q.window.batch_last = datetime.now()
         q.ready = False
         self.assertFalse(q.can_advance())
         q.ready = True
@@ -146,6 +205,10 @@ class PullTests(TestCase):
         self.assertFalse(q.can_advance())
         q.window.webstate.text.return_value = "网页 · 网页待确认"
         q.progress((36,True))
+        q.tick()
+        q.window.sync_batch_list.assert_called_with(True)
+        self.assertEqual(q.row["no"],"1")
+        q.sync_consumed = False
         q.tick()
         self.assertEqual(q.row["no"],"2")
         q.prepare((36,None))

@@ -5,7 +5,7 @@ from PySide6.QtCore import Qt, QTimer, QTime, QLockFile
 from engine import *
 from app_version import VERSION
 from overview import DayOverview
-from image_pull import update_progress
+from image_pull import remember_printed
 from pull_queue import PullQueue
 from worker import Worker, select_batches
 from ui_tables import DataTable, cell, QuantityDelegate, StatusDelegate, status_colors
@@ -233,7 +233,6 @@ class Window(QWidget):
         self.reset_results("待执行")
         self.overview = DayOverview(self.store)
         self.pulls = PullQueue(self)
-        self.progress_last = datetime.min
         self.batch_running = False
         self.batch_last = datetime.min
         self.overview.mode.setCurrentIndex(2)
@@ -1073,15 +1072,12 @@ class Window(QWidget):
             self.batch_last = datetime.min
             self.overview.batch_notice = ""
             self.overview.reload()
-        partial = not manual and self.batch_last.date() == now.date() and now - self.batch_last < timedelta(minutes=30)
         if self.batch_running:
             return
-        if partial and now - self.progress_last < timedelta(minutes=10):
+        interval = self.pulls.refresh_interval if self.pulls.enabled else timedelta(minutes=10)
+        if (not manual and self.batch_last.date() == now.date()
+                and timedelta() <= now - self.batch_last < interval):
             return
-        if partial:
-            previous = self.store.get("latest_batch_list", {})
-            if previous.get("factory") != factory or previous.get("day") != day or not previous.get("rows"):
-                return
         if self.pulls.enabled and factory != self.pulls.factory:
             return
         state = self.webstate.text()
@@ -1092,7 +1088,7 @@ class Window(QWidget):
             return
         self.batch_running = True
         self.overview.batch_sync.setEnabled(False)
-        self.overview.batch_notice = "检查套图进度中…" if partial else "后台同步今日批次中…"
+        self.overview.batch_notice = "后台同步今日批次、套图和印刷进度中…"
         self.overview.reload()
 
         def finish(data):
@@ -1104,9 +1100,7 @@ class Window(QWidget):
                 self.overview.batch_notice = ""
                 self.overview.reload()
                 return
-            if not partial:
-                self.batch_last = checked
-            self.progress_last = checked
+            self.batch_last = checked
             self.pulls.ready = False
             try:
                 if "error" in data:
@@ -1114,10 +1108,12 @@ class Window(QWidget):
                 if data.get("factory") != factory or not isinstance(data.get("rows"), list):
                     raise ValueError("后台批次工厂或数据不符")
                 stamp = checked.strftime("%H:%M:%S")
-                snapshot = update_progress(previous, data, stamp) if partial else dict(
-                    data, day=day, checked=stamp, progress_at=stamp,
+                remember_printed(self.store, day, data)
+                snapshot = dict(
+                    data, day=day, checked=stamp,
                     started=now.isoformat(" ", timespec="microseconds"))
                 self.store.put("latest_batch_list", snapshot)
+                self.pulls.sync_consumed = False
                 self.pulls.ready = True
                 self.overview.batch_notice = ""
                 self.history()

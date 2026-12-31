@@ -198,6 +198,7 @@ class DayOverview(QWidget):
         self.title.setText(day + "   当天建批总览")
         if batches:
             snapshot, self.rows = self.store.batch_overview(day, self.factory)
+            self.erp_batches = {r["no"]: r for r in (snapshot or {}).get("rows", [])}
             self.pull_counts = self.store.get(f"pull:{day}:{self.factory or (snapshot or {}).get('factory')}", {})
             self.labels = ["今日已建批", "本机自动建批", "其他来源"]
             for i in range(6):
@@ -208,9 +209,7 @@ class DayOverview(QWidget):
                     count = batch_count(part) if snapshot or part else "未同步"
                     button.setText(self.labels[i] + "\n" + count)
             hint = (f"ERP 最近同步 {snapshot['checked']}。" if snapshot else "")
-            if snapshot and snapshot.get("progress_at"):
-                hint += f"套图更新 {snapshot['progress_at']}。"
-            hint += self.batch_notice or "批次每 30 分钟同步，套图每 10 分钟检查。"
+            hint += self.batch_notice or "总览每 10 分钟同步。开启自动拉图后每分钟同步，每批扫码前单独复核。"
             pending = sum(r[3] is None for r in self.rows)
             if pending:
                 hint += f" {pending} 批套图进度待 ERP 同步。"
@@ -280,7 +279,7 @@ class DayOverview(QWidget):
                 self.counter.setText(batch_count(items))
             self.fill(self.batch_table, [
                 (time, no, scheme, category, kind, f"{qty[0]}/{qty[1]}" if qty else "待同步", source,
-                 self.pull_counts.get(no) or pull_label(scheme, qty))
+                 self.pull_counts.get(no) or pull_label(scheme, qty, self.erp_batches.get(no, {})))
                 for time, source, no, qty, scheme, category, kind in items])
         elif detail:
             factory, status, material = self.group
