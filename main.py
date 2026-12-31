@@ -14,7 +14,7 @@ from plan_dialog import PlanDialog, edit_morning, rule_details
 from rule_picker import ChoiceButton, ReasonPicker, RuleSync
 from PySide6.QtCore import QUrl
 from embedded import Browser, URL
-from PySide6.QtGui import QColor
+from PySide6.QtGui import QColor, QIcon
 
 
 def button(title, fn, primary=False):
@@ -131,13 +131,15 @@ class Window(QWidget):
         box = QVBoxLayout(self)
         box.setContentsMargins(26, 22, 26, 24)
         box.setSpacing(16)
+        logo = QLabel()
+        logo.setPixmap(self.windowIcon().pixmap(32, 32))
         title = QLabel("方果  ·  自动建批")
         title.setObjectName("title")
         self.state = QLabel()
         self.state.hide()
         self.state.linkActivated.connect(lambda _: self.tabs.setCurrentWidget(self.pages["详细日志"]))
         self.running_text = ""
-        row(box, title, None, self.webstate, self.state)
+        row(box, logo, title, None, self.webstate, self.state)
         self.tabs = tabs = QTabWidget()
         box.addWidget(tabs)
 
@@ -1582,7 +1584,12 @@ class Window(QWidget):
 
 
 if __name__ == "__main__":
+    if sys.platform == "win32":
+        import ctypes
+
+        ctypes.windll.shell32.SetCurrentProcessExplicitAppUserModelID("Fangguo.AutoBatchCreation")
     app = QApplication(sys.argv)
+    app.setWindowIcon(QIcon(str(Path(__file__).with_name("assets") / "fangguo.ico")))
     root = Path(os.environ["LOCALAPPDATA"]) / "FangguoBatch"
     if "--smoke" in sys.argv or "--web-smoke" in sys.argv:
         import tempfile
