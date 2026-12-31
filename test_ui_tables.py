@@ -108,6 +108,7 @@ class OperatorFlow(TestCase):
                 w.worker.factory_id = "123"
                 w.set_session("已登录")
                 w.observed_scope = Mock(return_value=("123", ("2026-12-01", "2026-12-02")))
+                w.keep_today.setChecked(False)
                 with patch("main.confirm", return_value=False) as ask, patch.object(w, "start") as start:
                     for mode, action, effect in [(1, "逐批确认", "确认建批"), (2, "自动提交", "不再逐批确认")]:
                         w.mode.setCurrentIndex(mode)

@@ -17,6 +17,10 @@ from embedded import Browser, URL
 from PySide6.QtGui import QColor, QIcon
 
 
+def is_today_range(scope, day):
+    return bool(scope and scope[1] == (day+" 00:00:00", day+" 23:59:59"))
+
+
 def button(title, fn, primary=False):
     b = QPushButton(title)
     if primary:
@@ -240,9 +244,12 @@ class Window(QWidget):
         self.overview.batch_sync.clicked.connect(lambda: self.sync_batch_list(True))
         self.overview.mode.currentIndexChanged.connect(lambda _: self.sync_batch_list())
         self.factory = page("方果 ERP")
+        self.keep_today = QCheckBox("推单日期保持今天全天")
+        self.keep_today.setChecked(True)
         row(
             self.factory,
-            "推单日期默认今天全天，可手动修改。切回运行控制后保留当前页面。",
+            self.keep_today,
+            "空闲时自动校正。查历史订单请先取消勾选。",
             None,
             button("返回订单审核", self.return_review),
             button("运行控制", lambda: tabs.setCurrentWidget(self.pages["运行控制"]), True),
@@ -774,9 +781,10 @@ class Window(QWidget):
             packet[1].put({"error": "请在「方果 ERP」内登录并核对推单日期", "notClicked": True})
         else:
             cmd, answer = packet
-            if cmd["op"] == "status" and not self.busy and not self.schedule and not self.bound_scope:
+            if (cmd["op"] == "status" and not self.busy and not self.schedule
+                    and not self.bound_scope and self.keep_today.isChecked()):
                 day = datetime.now().date().isoformat()
-                if self.browser.review_day != day and self.browser.review_attempts < 3:
+                if not is_today_range(self.observed_scope(), day) and datetime.now() >= self.browser.review_retry_at:
                     packet = (dict(cmd, op="reviewToday", day=day), answer)
             self.browser.request(packet)
 
@@ -1350,6 +1358,12 @@ class Window(QWidget):
     def observed_scope(self):
         return getattr(getattr(self.worker, "erp", None), "observed_scope", None)
 
+    def check_review_date(self, scope):
+        if not self.keep_today.isChecked() or is_today_range(scope, str(datetime.now().date())):
+            return True
+        QMessageBox.warning(self, "推单日期待确认", "请等订单审核页恢复今天全天后再启动。若要使用其他日期，请先取消勾选「推单日期保持今天全天」。")
+        return False
+
     def begin(self):
         if self.busy:
             return
@@ -1365,6 +1379,8 @@ class Window(QWidget):
         mode = self.mode.currentIndex()
         plan = self.plan_view()
         scope = self.observed_scope()
+        if not self.check_review_date(scope):
+            return
         if (mode or trigger) and (not scope or scope[0] != plan.boot[1] or "已登录" not in self.webstate.text()):
             return QMessageBox.warning(self, "启动检查", "请返回订单审核页，确认登录工厂和推单日期。")
         detail = ""
@@ -1412,6 +1428,8 @@ class Window(QWidget):
             if t["id"] in plan.records and not plan.records[t["id"]].endswith("已跳过"):
                 return QMessageBox.warning(self, "今日已处理", plan.records[t["id"]])
             scope = self.observed_scope()
+            if not self.check_review_date(scope):
+                return
             if not scope or scope[0] != factory:
                 return QMessageBox.warning(self, "立即执行", "请返回订单审核页，确认工厂和推单日期。")
             if not confirm(self, "立即执行", f'{t["name"]} · {self.mode.currentText()}，忽略时间和数量条件，占用今日执行次数。\n' + self.scope_label.text()):

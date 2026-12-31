@@ -289,6 +289,12 @@ class Startup(TestCase):
                     self.assertIsNone(window.daily)
                     window.start.assert_not_called()
                     self.assertEqual(window.execute_button.text(), "开始模拟")
+                    self.assertTrue(window.keep_today.isChecked())
+                    with patch("main.QMessageBox.warning") as warning:
+                        window.execute_button.click()
+                        warning.assert_called_once()
+                        window.start.assert_not_called()
+                    window.keep_today.setChecked(False)
                     window.execute_button.click()
                     window.start.assert_called_once_with("run")
                     window.start.reset_mock()

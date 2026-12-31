@@ -61,12 +61,14 @@ class DateTest(TestCase):
             self.assertTrue(page.is_hidden("#panel"))
             browser.close()
 
-    def test_only_initialize_while_idle_once_per_day(self):
+    def test_restore_today_after_erp_resets_range_while_idle(self):
         from main import Window
-        from unittest.mock import Mock
+        from unittest.mock import Mock, patch
+        from datetime import datetime, timedelta
         w = Mock(busy=False, schedule=None, bound_scope=None)
-        w.browser.review_day = None
-        w.browser.review_attempts = 0
+        w.keep_today.isChecked.return_value = True
+        w.browser.review_retry_at = datetime.min
+        w.observed_scope.return_value = None
         def request():
             Window.request_web(w, ({"op": "status"}, None))
             return w.browser.request.call_args.args[0][0]
@@ -78,10 +80,25 @@ class DateTest(TestCase):
         w.busy = False
         cmd = request()
         self.assertEqual(cmd["op"], "reviewToday")
-        w.browser.review_day = cmd["day"]
+        day = cmd["day"]
+        w.observed_scope.return_value = ("10732", (day+" 00:00:00", day+" 23:59:59"))
         self.assertEqual(request()["op"], "status")
-        w.browser.review_day = "2000-01-01"
+        self.assertTrue(Window.check_review_date(w, w.observed_scope()))
+        start = date.fromisoformat(day) - timedelta(days=6)
+        w.observed_scope.return_value = ("10732", (f"{start} 00:00:00", day+" 23:59:59"))
         self.assertEqual(request()["op"], "reviewToday")
+        with patch("main.QMessageBox.warning") as warning:
+            self.assertFalse(Window.check_review_date(w, w.observed_scope()))
+            warning.assert_called_once()
+        w.browser.review_retry_at = datetime.now() + timedelta(minutes=1)
+        self.assertEqual(request()["op"], "status")
+        w.browser.review_retry_at = datetime.min
+        w.bound_scope = w.observed_scope()
+        self.assertEqual(request()["op"], "status")
+        w.bound_scope = None
+        w.keep_today.isChecked.return_value = False
+        self.assertEqual(request()["op"], "status")
+        self.assertTrue(Window.check_review_date(w, w.observed_scope()))
 
     def test_change(self):
         with sync_playwright() as pw:

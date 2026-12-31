@@ -1,4 +1,5 @@
 import json, time, uuid
+from datetime import datetime, timedelta
 from pathlib import Path
 from PySide6.QtCore import QTimer, QUrl, Slot, QRect
 from PySide6.QtWebEngineWidgets import QWebEngineView
@@ -28,7 +29,7 @@ class Browser(QWebEngineView):
         self.can_commit = lambda: False
         self.stop_requested = lambda: False
         self.seq = 0
-        self.review_day = None
+        self.review_retry_at = datetime.min
         self.review_attempts = 0
         self.loadStarted.connect(self.loading)
         self.loadFinished.connect(self.finished)
@@ -36,7 +37,7 @@ class Browser(QWebEngineView):
     def loading(self):
         self.seq += 1
         self.loaded = False
-        self.review_day = None
+        self.review_retry_at = datetime.min
         self.review_attempts = 0
 
     def finished(self, ok):
@@ -171,10 +172,12 @@ class Browser(QWebEngineView):
             if cmd["op"] == "reviewToday":
                 day = cmd["day"]
                 if not result.get("error") and result.get("dates") == [day+" 00:00:00", day+" 23:59:59"]:
-                    self.review_day = day
+                    self.review_retry_at = datetime.min
                     self.review_attempts = 0
                 elif result.get("error","").startswith(("未找到推单日期", "未能自动选择", "推单日期已回退")):
                     self.review_attempts += 1
+                    if self.review_attempts >= 3:
+                        self.review_retry_at = datetime.now() + timedelta(minutes=1)
                     self.window().log(f"推单日期自动定位第 {self.review_attempts} 次失败 · {result['error']}")
             if cmd["op"] == "submit" and result.get("awaitingCommit"):
                 token = cmd["commitKey"]
