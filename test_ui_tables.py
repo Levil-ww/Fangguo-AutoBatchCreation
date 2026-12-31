@@ -128,6 +128,25 @@ class OperatorFlow(TestCase):
                 w.close()
                 w.store.db.close()
 
+    def test_page_reuses_matches_until_filter_changes(self):
+        from overview import DayOverview, group_key
+        from unittest.mock import patch
+
+        app = QApplication.instance() or QApplication([])
+        w = DayOverview(None)
+        w.labels = ["全部"]
+        w.rows = [("12", "已核实", f"O{i}", str(i), "纸", "", "1", "", "") for i in range(210)]
+        w.group = group_key(w.rows[0])
+        w.render()
+        with patch("overview.group_key", side_effect=AssertionError):
+            w.move_page(1)
+        self.assertEqual(w.table.item(0, 0).text(), "O100")
+        self.assertEqual(len(w.orders), 210)
+        w.search.setText("O209")
+        self.assertEqual(w.page, 0)
+        self.assertEqual(w.orders, ["O209"])
+        self.assertEqual(w.table.rowCount(), 1)
+
     def test_header_login_and_task_states(self):
         from datetime import datetime
         from unittest.mock import patch

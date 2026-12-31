@@ -1,3 +1,4 @@
+from collections import Counter
 from datetime import datetime
 from PySide6.QtCore import QTimer, Signal
 from PySide6.QtWidgets import (
@@ -225,10 +226,11 @@ class DayOverview(QWidget):
             return
         self.rows = self.store.overview(day, simulate)
         self.labels = ["今日累计", "已模拟" if simulate else "已核实", "未入批", "异常或暂缓", "待核实", "ERP 已建批"]
+        counts = Counter(row[1] for row in self.rows)
         for i, label in enumerate(self.labels):
             button = self.metrics.button(i)
             button.setVisible(not (simulate and i >= 4))
-            number = sum(1 for row in self.rows if i == 0 or row[1] == label)
+            number = counts[label] if i else len(self.rows)
             button.setText(f"{label}\n{number:,} 张")
         self.hint.setToolTip("本机今日查询和记录按工厂、条码去重。"
                              + ("模拟未提交，旧版无工厂信息的记录单列。" if simulate else
@@ -253,14 +255,18 @@ class DayOverview(QWidget):
         self.table.scrollToTop()
 
     def move_page(self, delta):
+        if self.group is None:
+            return
         self.page += delta
-        self.render()
+        self.counter.setText(self.detail_count)
+        self.render_page()
         self.table.scrollToTop()
 
     def render(self):
         i = self.metrics.checkedId()
         text = self.search.text().strip().lower()
         items = [r for r in self.rows if (not i or r[1] == self.labels[i])
+                 and (self.group is None or group_key(r) == self.group)
                  and (not text or any(text in str(value).lower() for value in r))]
         batches = self.mode.currentIndex() == 2
         detail = self.group is not None
@@ -268,8 +274,7 @@ class DayOverview(QWidget):
         self.summary.setVisible(not batches and not detail)
         self.table.setVisible(detail)
         self.pager.hide()
-        if detail:
-            items = [r for r in items if group_key(r) == self.group]
+        self.detail_rows = items if detail else []
         self.orders = list(dict.fromkeys(str(r[2]) for r in items))
         self.copy.setEnabled(bool(items))
         self.counter.setText(f"{len(self.orders):,} 单 · {len(items):,} 张" if items else "暂无匹配记录")
@@ -284,15 +289,8 @@ class DayOverview(QWidget):
         elif detail:
             factory, status, material = self.group
             self.hint.setText(f"{status}  /  {material or '未知材质'}  /  工厂 {factory or '未知'}    ·    搜索和复制覆盖本组所有页")
-            last = max(0, (len(items) - 1) // PAGE_SIZE)
-            self.page = max(0, min(self.page, last))
-            self.previous.setEnabled(self.page > 0)
-            self.next_page.setEnabled(self.page < last)
-            self.page_info.setText(f"第 {self.page + 1} / {last + 1} 页")
-            self.pager.setVisible(last > 0)
-            start = self.page * PAGE_SIZE
-            self.fill(self.table, [(r[2], r[3], r[8], r[5], r[7], r[0])
-                                   for r in items[start:start + PAGE_SIZE]])
+            self.detail_count = self.counter.text()
+            self.render_page()
         else:
             groups = summarize(items)
             self.keys = [key for key, rows in groups]
@@ -301,6 +299,18 @@ class DayOverview(QWidget):
                 (status, material, f"{len({r[2] for r in rows}):,}", f"{len(rows):,}",
                  factory, rows[0][0], "查看明细")
                 for (factory, status, material), rows in groups])
+
+    def render_page(self):
+        items = self.detail_rows
+        last = max(0, (len(items) - 1) // PAGE_SIZE)
+        self.page = max(0, min(self.page, last))
+        self.previous.setEnabled(self.page > 0)
+        self.next_page.setEnabled(self.page < last)
+        self.page_info.setText(f"第 {self.page + 1} / {last + 1} 页")
+        self.pager.setVisible(last > 0)
+        start = self.page * PAGE_SIZE
+        self.fill(self.table, [(r[2], r[3], r[8], r[5], r[7], r[0])
+                               for r in items[start:start + PAGE_SIZE]])
 
     @staticmethod
     def fill(table, items):
