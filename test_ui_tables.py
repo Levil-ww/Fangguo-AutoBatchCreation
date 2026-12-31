@@ -95,3 +95,110 @@ class TableLayout(TestCase):
                 d.close()
                 w.close()
                 w.store.db.close()
+
+class OperatorFlow(TestCase):
+    def test_real_modes_show_scope_and_cancel_before_start(self):
+        from unittest.mock import Mock, patch
+
+        app = QApplication.instance() or QApplication([])
+        with TemporaryDirectory() as root:
+            w = Window(Path(root))
+            try:
+                w.browser = Mock()
+                w.worker.factory_id = "123"
+                w.set_session("已登录")
+                w.observed_scope = Mock(return_value=("123", ("2026-12-01", "2026-12-02")))
+                with patch("main.confirm", return_value=False) as ask, patch.object(w, "start") as start:
+                    for mode, action, effect in [(1, "逐批确认", "确认建批"), (2, "自动提交", "不再逐批确认")]:
+                        w.mode.setCurrentIndex(mode)
+                        for trigger in range(3):
+                            w.trigger.setCurrentIndex(trigger)
+                            self.assertEqual(w.plan_button.isHidden(), trigger != 2)
+                            self.assertIn(action, w.execute_button.text())
+                            if trigger == 2:
+                                continue
+                            w.execute_button.click()
+                            info = ask.call_args.kwargs["info"]
+                            for word in (effect, "123", "2026-12-01", "2026-12-02"):
+                                self.assertIn(word, info)
+                            self.assertIsNone(w.schedule)
+                    self.assertEqual(ask.call_count, 4)
+                    start.assert_not_called()
+            finally:
+                w.close()
+                w.store.db.close()
+
+    def test_header_login_and_task_states(self):
+        from datetime import datetime
+        from unittest.mock import patch
+        from PySide6.QtWidgets import QPushButton
+
+        app = QApplication.instance() or QApplication([])
+        with TemporaryDirectory() as root:
+            w = Window(Path(root))
+            try:
+                self.assertTrue(w.state.isHidden())
+                self.assertNotIn("打开方果", [b.text() for b in w.findChildren(QPushButton)])
+                for raw, shown in [("待登录", "请登录方果"), ("网页待确认", "网页待确认"),
+                                   ("已连接 · 已登录", "已登录")]:
+                    w.set_session(raw)
+                    self.assertEqual(w.webstate.text(), shown)
+                with patch.object(w.worker.queue, "put"):
+                    w.start("test")
+                    self.assertEqual(w.state.text(), "正在只读测试")
+                    w.worker.check_state.emit("工厂端缺码，暂缓 2 张")
+                    self.assertIn("暂缓 2 张", w.summary.text())
+                    w.done(True)
+                    self.assertTrue(w.state.isHidden())
+                    w.mode.setCurrentIndex(1)
+                    w.start("run")
+                    self.assertEqual(w.state.text(), "正在建批")
+                    w.pause()
+                    self.assertEqual(w.state.text(), "正在暂停")
+                    w.worker.paused_at_checkpoint.emit()
+                    self.assertEqual(w.state.text(), "已暂停")
+                    w.pause()
+                    self.assertEqual(w.state.text(), "正在建批")
+                    w.done(False)
+                    self.assertIn("查看原因", w.state.text())
+                    w.state.linkActivated.emit("log")
+                    self.assertIs(w.tabs.currentWidget(), w.pages["详细日志"])
+                    w.schedule = 1
+                    w.next = datetime(2026, 12, 31, 14, 30)
+                    w.show_activity()
+                    self.assertIn("14:30", w.state.text())
+                    w.pause()
+                    self.assertEqual(w.state.text(), "已暂停")
+                    w.pause()
+                    self.assertIn("14:30", w.state.text())
+                    w.stop()
+                    self.assertTrue(w.state.isHidden())
+            finally:
+                w.busy = False
+                w.close()
+                w.store.db.close()
+
+    def test_header_daily_waiting(self):
+        from datetime import datetime
+        from unittest.mock import patch
+        from daily_plan import task, DailyPlan
+
+        app = QApplication.instance() or QApplication([])
+        with TemporaryDirectory() as root:
+            w = Window(Path(root))
+            try:
+                with patch("main.datetime") as clock:
+                    clock.now.return_value = datetime(2026, 12, 31, 13, 30)
+                    w.trigger.setCurrentIndex(2)
+                    w.daily = DailyPlan(w.store, [task("下午", "14:30", 0)], (1, "123"))
+                    w.schedule = 2
+                    w.tick()
+                    self.assertEqual(w.state.text(), "等待执行 · 下次 14:30")
+                    w.pause()
+                    w.set_session("已登录")
+                    self.assertEqual(w.state.text(), "已暂停")
+                    w.pause()
+                    self.assertIn("14:30", w.state.text())
+            finally:
+                w.close()
+                w.store.db.close()

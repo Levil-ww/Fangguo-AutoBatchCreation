@@ -200,6 +200,7 @@ class Worker(QThread):
     display = Signal(str)
     session = Signal(str)
     check_state = Signal(str)
+    paused_at_checkpoint = Signal()
     done = Signal(bool)
     ask = Signal(str)
     quantities = Signal(object)
@@ -236,6 +237,8 @@ class Worker(QThread):
         self._simulated[self.factory_id] = value
 
     def check(self):
+        if self.pause.is_set():
+            self.paused_at_checkpoint.emit()
         while self.pause.is_set() and not self.stop.wait(0.15):
             pass
         if self.stop.is_set():

@@ -63,11 +63,13 @@ def clean(s):
     )
 
 
-def confirm(parent, title, desc):
+def confirm(parent, title, desc, *, info=None):
     m = QMessageBox(parent)
     m.setWindowTitle(title)
     m.setTextFormat(Qt.PlainText)
     m.setText(desc.split("\n")[0])
+    if info:
+        m.setInformativeText(info)
     if "\n" in desc:
         m.setDetailedText(desc)
     m.setStandardButtons(QMessageBox.Yes | QMessageBox.No)
@@ -120,10 +122,10 @@ class Window(QWidget):
         self.worker.review_plan.connect(self.review_plan)
         self.worker.recovery_done.connect(self.recovered)
         self.worker.quantities.connect(self.choose_counts)
-        self.webstate = QLabel("网页 · 未检测")
-        self.checkstate = QLabel("核验 · 未测试")
+        self.webstate = QLabel("正在检查登录状态")
         self.worker.session.connect(self.set_session)
-        self.worker.check_state.connect(lambda s: self.checkstate.setText("核验 · " + s))
+        self.worker.check_state.connect(self.show_check)
+        self.worker.paused_at_checkpoint.connect(self.show_paused)
         self.root = root
         self.browser = None
         box = QVBoxLayout(self)
@@ -131,16 +133,11 @@ class Window(QWidget):
         box.setSpacing(16)
         title = QLabel("方果  ·  自动建批")
         title.setObjectName("title")
-        self.state = QLabel("等待手动启动")
-        row(
-            box,
-            title,
-            None,
-            self.webstate,
-            self.checkstate,
-            self.state,
-            button("打开方果", self.open_factory),
-        )
+        self.state = QLabel()
+        self.state.hide()
+        self.state.linkActivated.connect(lambda _: self.tabs.setCurrentWidget(self.pages["详细日志"]))
+        self.running_text = ""
+        row(box, title, None, self.webstate, self.state)
         self.tabs = tabs = QTabWidget()
         box.addWidget(tabs)
 
@@ -175,6 +172,8 @@ class Window(QWidget):
         self.plan_check = QCheckBox("先调整建批计划")
         self.plan_check.setToolTip("按正式规则生成计划，可调整每批张数上限及执行顺序，之后逐批确认。")
         self.extra_preview = False
+        self.pause_button = button("暂停", self.pause)
+        self.stop_button = button("停止全部任务", self.stop)
         self.execute_button = button("", self.begin, True)
         self.trigger.currentIndexChanged.connect(self.update_execute_button)
         self.mode.currentIndexChanged.connect(self.update_execute_button)
@@ -184,8 +183,8 @@ class Window(QWidget):
             self.execute_button,
             self.manual_quantity,
             self.plan_check,
-            button("暂停 / 继续", self.pause),
-            button("停止调度与任务", self.stop),
+            self.pause_button,
+            self.stop_button,
             None,
             button("使用示例数据预览", lambda: self.start("demo")),
         )
@@ -358,7 +357,7 @@ class Window(QWidget):
         actions = QHBoxLayout()
         actions.setSpacing(8)
         actions.addWidget(button("只读测试", lambda: self.start("test")))
-        actions.addWidget(button("查看审核页", self.open_factory))
+        actions.addWidget(button("1  登录 / 核对工厂和日期", self.open_factory))
         grid.addLayout(actions, 0, 2)
         divider = QFrame()
         divider.setFixedHeight(1)
@@ -394,7 +393,7 @@ class Window(QWidget):
         mode_hint = QLabel()
         mode_hint.setObjectName("hint")
         def describe_mode(index):
-            mode_hint.setText(("只预览结果，不提交审核", "每批确认后真实提交", "自动真实提交，无需逐批确认")[index])
+            mode_hint.setText(("只预览结果，不提交审核", "核对订单后，点「确认建批」才会提交", "启动后自动提交，不再逐批询问")[index])
             mode_hint.setStyleSheet("color:#b54708" if index else "color:#08755d")
 
         self.mode.currentIndexChanged.connect(describe_mode)
@@ -402,7 +401,7 @@ class Window(QWidget):
         selector_width = max(self.mode.sizeHint().width(), self.trigger.sizeHint().width()) + 28
         self.mode.setFixedWidth(selector_width)
         self.trigger.setFixedWidth(selector_width)
-        section(2, "运行方式", self.mode, "急单阈值", self.urgent, mode_hint)
+        section(2, "2  如何提交", self.mode, "急单阈值", self.urgent, mode_hint)
         self.urgent.setToolTip("距截止时间不足设定分钟数的订单优先处理")
         hint = QLabel()
         hint.setObjectName("hint")
@@ -412,15 +411,16 @@ class Window(QWidget):
         self.today.setMaximumWidth(480)
 
         def describe_trigger(index):
+            self.plan_button.setVisible(index == 2 or bool(self.schedule))
             self.interval.setVisible(index == 1)
             self.today.setVisible(index == 2)
             hint.setVisible(index != 2)
-            hint.setText("确认店铺订单已同步到工厂后，再执行一次" if not index else "手动启动后立即执行，之后按间隔重复")
+            hint.setText("确认店铺订单已同步到工厂后，再执行一次" if not index else "立即执行首轮，每轮结束后等待所选时间再执行")
             self.update_today()
 
         self.trigger.currentIndexChanged.connect(describe_trigger)
         self.mode.currentIndexChanged.connect(self.update_today)
-        section(3, "执行方式", self.trigger, self.interval, self.plan_button, hint, self.today)
+        section(3, "3  何时执行", self.trigger, self.interval, self.plan_button, hint, self.today)
         describe_trigger(self.trigger.currentIndex())
 
     def plan_view(self):
@@ -454,6 +454,11 @@ class Window(QWidget):
             t = pending[0]
             status = plan.status(t, now)
             info += " · 下一项 " + (t["start"] if status == "等待执行" else status) + " " + t["name"]
+        if self.daily and not self.active_task and not self.busy and not self.worker.pause.is_set():
+            waiting = "等待执行"
+            if pending:
+                waiting += " · " + ("下次 " + t["start"] if status == "等待执行" else status)
+            self.show_status(waiting, "#087651")
         self.today.setToolTip(info)
         self.today.setText(self.today.fontMetrics().elidedText(info, Qt.ElideRight, 470))
 
@@ -763,10 +768,42 @@ class Window(QWidget):
             self.browser.request(packet)
 
     def set_session(self, s):
-        self.webstate.setText("网页 · " + s)
+        label = "已登录" if "已登录" in s else "请登录方果" if s == "待登录" else s
+        self.webstate.setText(label)
+        self.webstate.setToolTip(s)
         self.update_today()
-        color = "#087651" if "已登录" in s else "#a4500b"
+        color = "#087651" if "已登录" in s else "#b42318" if s == "待登录" else "#a4500b"
         self.webstate.setStyleSheet(f"font-weight:bold;color:{color};padding:6px")
+
+    def show_check(self, message):
+        if self.action == "test":
+            self.summary.setText("只读测试 · " + message)
+
+    def show_status(self, text="", color="#16559e"):
+        if self.state.text() != text:
+            self.state.setText(text)
+            self.state.setStyleSheet(f"font-weight:bold;color:{color};padding:6px")
+        self.state.setVisible(bool(text))
+
+    def show_problem(self, text):
+        self.show_status(text + ' · <a href="log" style="color:#b42318">查看原因</a>', "#b42318")
+
+    def show_paused(self):
+        if self.worker.pause.is_set():
+            self.show_status("已暂停", "#a4500b")
+
+    def show_activity(self):
+        if self.worker.pause.is_set():
+            if not self.busy:
+                self.show_paused()
+        elif self.busy:
+            self.show_status(self.running_text)
+        elif self.daily:
+            self.update_today()
+        elif self.schedule == 1:
+            self.show_status("等待执行 · 下次 " + self.next.strftime("%H:%M:%S"), "#087651")
+        else:
+            self.show_status()
 
     def log(self, s):
         self.console.appendPlainText(datetime.now().strftime("%H:%M:%S") + "    " + s)
@@ -1018,13 +1055,17 @@ class Window(QWidget):
         self.worker.stop.clear()
         self.worker.pause.clear()
         self.update_execute_button()
-        self.state.setText("工厂端复核中")
+        self.running_text = "工厂端复核中"
+        self.show_activity()
         self.worker.queue.put(("recover", record, scope))
 
     def recovered(self, success, message):
         self.busy = False
         self.browser.setEnabled(True)
-        self.state.setText("复核完成" if success else "复核未通过")
+        if success:
+            self.show_status()
+        else:
+            self.show_problem("复核未通过")
         self.log(message)
         self.update_execute_button()
         self.history()
@@ -1271,14 +1312,20 @@ class Window(QWidget):
         self.plan_check.setVisible(self.mode.currentIndex() == 1 and self.trigger.currentIndex() == 0)
         self.plan_check.setEnabled(not self.busy)
         paused = self.worker.pause.is_set()
+        self.pause_button.setText("继续" if paused else "暂停")
+        self.pause_button.setEnabled(bool(self.busy or self.schedule))
+        self.stop_button.setEnabled(bool(self.busy or self.schedule))
         preview = self.schedule and self.mode.currentIndex() == 0
         self.execute_button.setEnabled(not self.busy and not paused and bool(not self.schedule or preview))
         if preview:
             self.execute_button.setText("立即模拟一次")
             self.execute_button.setToolTip("按当前时间手动模拟，不占用计划次数，不影响后续模拟条码。")
         else:
-            single = "开始模拟" if not self.mode.currentIndex() else "执行一次"
-            action = (single, "启动循环", "启动定时计划")[self.trigger.currentIndex()]
+            action = (
+                ("开始模拟", "启动循环", "启动定时计划"),
+                ("开始逐批确认", "循环逐批确认", "定时逐批确认"),
+                ("自动提交一次", "循环自动提交", "定时自动提交"),
+            )[self.mode.currentIndex()][self.trigger.currentIndex()]
             self.execute_button.setText("调度中" if self.schedule else action)
             self.execute_button.setToolTip("")
 
@@ -1286,6 +1333,7 @@ class Window(QWidget):
         self.update_execute_button()
         for field in (self.mode, self.trigger, self.interval, self.urgent):
             field.setEnabled(not locked)
+        self.plan_button.setVisible(locked or self.trigger.currentIndex() == 2)
         self.plan_button.setText("查看今日计划" if locked else "编辑定时计划")
 
     def observed_scope(self):
@@ -1318,15 +1366,15 @@ class Window(QWidget):
                 return QMessageBox.warning(self, "定时计划", msg)
             detail = f"\n仅执行 {plan.authorized_day} 当天计划，结束后自动停止。\n" + "\n".join(
                 f'{timing(t)} {t["name"]} · {condition(t)} · {GROUPS[t["group"]]}' for t in plan.tasks)
-        prompt = "将按网页日期真实审核建批，请核对工厂和计划。"
-        if mode == 2 and trigger == 2:
-            prompt = f"确认工厂 {plan.boot[1]} 的订单已同步？仅今日自动审核建批，不再逐批确认。"
-        if scope:
-            detail = f"\n工厂 {scope[0]} · 推单日期 {' 至 '.join(scope[1])}" + detail
         if mode:
-            detail += "\n核验方式：工厂端网页登录"
-        if mode and not confirm(self, "开启真实操作", prompt + detail):
-            return
+            effect = "每批核对后，点击「确认建批」才会提交。" if mode == 1 else "将自动审核建批，不再逐批确认。"
+            when = ("仅执行一轮。", f"立即执行，每轮结束 {self.interval.value()} 分钟后重复，直到停止。",
+                    "仅按今日计划执行，结束后自动停止。")[trigger]
+            prompt = f"{self.mode.currentText()} · {self.trigger.currentText()}"
+            info = (f"工厂 {scope[0]} · 推单日期 {' 至 '.join(scope[1])}\n"
+                      f"{when}\n{effect}\n请确认订单已同步，是否启动？")
+            if not confirm(self, "开启真实操作", prompt + detail, info=info):
+                return
         self.store.put("interval", self.interval.value())
         self.store.put("urgent", self.urgent.value())
         self.bound_scope = scope
@@ -1336,7 +1384,7 @@ class Window(QWidget):
         self.schedule = trigger
         self.daily = plan if trigger == 2 else None
         self.next = datetime.now()
-        self.state.setText("调度中")
+        self.show_activity()
         self.log("调度已启动，请保持程序运行。" + detail)
         self.lock_schedule(True)
         self.tick()
@@ -1377,7 +1425,6 @@ class Window(QWidget):
 
     def end_daily(self):
         self.stop()
-        self.state.setText("当天计划已结束")
         self.log("当天计划已结束。下次请确认订单同步后重新启动。")
         self.update_today()
 
@@ -1433,7 +1480,9 @@ class Window(QWidget):
         self.update_execute_button()
         if self.browser and action in ("run", "morning", "node"):
             self.browser.setEnabled(False)
-        self.state.setText("执行中")
+        self.running_text = {"demo": "正在预览示例", "test": "正在只读测试"}.get(
+            action, "正在建批" if mode else "正在模拟")
+        self.show_status(self.running_text)
         scope = self.bound_scope if action in ("run", "morning", "node") else None
         if scope and not factory:
             factory = scope[0]
@@ -1456,10 +1505,10 @@ class Window(QWidget):
             return
         if self.worker.pause.is_set():
             self.worker.pause.clear()
-            self.state.setText("已继续")
+            self.show_activity()
         else:
             self.worker.pause.set()
-            self.state.setText("将在安全点暂停")
+            self.show_status("正在暂停" if self.busy else "已暂停", "#a4500b")
         self.update_execute_button()
 
     def stop(self):
@@ -1469,7 +1518,7 @@ class Window(QWidget):
         self.worker.stop.set()
         self.worker.pause.clear()
         self.lock_schedule(False)
-        self.state.setText("正在停止" if self.busy else "已停止")
+        self.show_status("正在停止" if self.busy else "")
 
     def done(self, success):
         if not self.schedule:
@@ -1483,9 +1532,10 @@ class Window(QWidget):
             plan.finish(task, datetime.now(), success, self.worker.waiting_morning,
                         self.worker.expired, self.worker.plan_detail)
             self.update_today()
-        if not success and self.extra_preview and self.schedule and self.worker.preview_cancelled:
+        cancelled = not success and self.extra_preview and self.schedule and self.worker.preview_cancelled
+        stopped = self.worker.stop.is_set()
+        if cancelled:
             self.summary.setText("已取消本次手动模拟，原调度继续。")
-            self.state.setText("调度中")
         elif not success:
             if self.action in ("run", "demo", "morning", "node"):
                 for i in range(self.results.rowCount()):
@@ -1500,11 +1550,12 @@ class Window(QWidget):
             self.log("本轮已停止，请按上方具体提示处理。")
             QApplication.alert(self)
             QApplication.beep()
-            self.state.setText("任务中止，请查看日志")
-        else:
-            self.state.setText("调度中" if self.schedule else "就绪")
         if not self.extra_preview:
             self.next = datetime.now() + timedelta(minutes=self.interval.value())
+        if success or cancelled or stopped:
+            self.show_activity()
+        else:
+            self.show_problem("任务中止")
         self.extra_preview = False
         self.update_execute_button()
         self.history()
