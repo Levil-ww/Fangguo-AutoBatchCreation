@@ -1151,11 +1151,30 @@ class Window(QWidget):
         self.overview.batch_notice = "后台同步今日批次、套图和印刷进度中…"
         self.overview.reload()
 
+        retry_delays = (2000, 5000)
+        attempt = 0
+
+        def read():
+            nonlocal attempt, now
+            if self.worker.closing.is_set():
+                return
+            now = datetime.now()
+            if str(now.date()) != day or factory != self.worker.factory_id:
+                return finish({})
+            attempt += 1
+            self.browser.factory_views.sync_batches(factory, day, finish)
+
         def finish(data):
+            checked = datetime.now()
+            current = str(checked.date()) == day and factory == self.worker.factory_id
+            if current and data.get("batchChanged") and attempt <= len(retry_delays):
+                delay = retry_delays[attempt - 1]
+                self.log(f"批次同步第 {attempt} 次读取 · {data['error']}，{delay // 1000} 秒后重查")
+                QTimer.singleShot(delay, read)
+                return
             self.batch_running = False
             self.overview.batch_sync.setEnabled(True)
-            checked = datetime.now()
-            if str(checked.date()) != day or factory != self.worker.factory_id:
+            if not current:
                 self.batch_last = datetime.min
                 self.overview.batch_notice = ""
                 self.overview.reload()
@@ -1178,11 +1197,12 @@ class Window(QWidget):
                 self.overview.batch_notice = ""
                 self.history()
             except (ValueError, sqlite3.Error) as ex:
-                self.overview.batch_notice = f"同步失败 · {str(ex)[:140]}，稍后自动重试。"
+                detail = f"连续 {attempt} 次读取有变化 · " if data.get("batchChanged") else ""
+                self.overview.batch_notice = f"同步失败 · {detail}{str(ex)[:140]}，稍后自动重试。"
                 self.log(self.overview.batch_notice)
             self.overview.reload()
 
-        self.browser.factory_views.sync_batches(factory, day, finish)
+        read()
 
     def review_plan(self, payload):
         try:

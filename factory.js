@@ -686,6 +686,7 @@ function fangguoPage(cmd) {
   }
   return run().catch(e=>({error:e.message}));
   async function batchList(){
+    const changed=error=>({error,batchChanged:true});
     const factory=()=>document.body.innerText.slice(0,300).match(/[（(]\s*(\d+)\s*[）)]/)?.[1];
     if(cmd.auto){
       const sameFactory=()=>{
@@ -779,7 +780,7 @@ function fangguoPage(cmd) {
       for(let step=0;step<300;step++){
         await sleep(140);
         check();
-        if(total()!==n||busy()||(active()&&active()!==page))fail("批次列表发生变化，请重新搜索");
+        if(total()!==n||busy()||(active()&&active()!==page))return changed("批次列表发生变化，请重新搜索");
         for(const row of all(".virtual-table-row-tr,tbody tr,.el-table-v2__row",root)){
           const [seq,stamp,no,progress,printing]=cols.map(i=>clean(row.children[i]));
           if(!seq&&!stamp)continue;
@@ -792,7 +793,13 @@ function fangguoPage(cmd) {
           const item={no,time:stamp.slice(10),mapped:Number(count[1]),total:Number(count[2]),printed:Number(printed[1]),
             scheme:clean(row.children[scheme]),category:labels(row.children[category]),
             kind:labels(row.children[kind])};
-          if(result.has(no)&&JSON.stringify(result.get(no))!==JSON.stringify(item))fail("批次内容变化，请重查");
+          const previous=result.get(no);
+          if(previous){
+            const fields={mapped:"套图",printed:"印刷",total:"总数",time:"合批时间",scheme:"审核方案",category:"类别",kind:"单多件"};
+            const diff=Object.keys(fields).filter(k=>previous[k]!==item[k])
+              .map(k=>fields[k]+" "+previous[k]+"→"+item[k]);
+            if(diff.length)return changed("批次内容变化 · "+no+" · "+diff.join("，"));
+          }
           result.set(no,item);
         }
         if(!scroll||scroll.scrollTop+scroll.clientHeight>=scroll.scrollHeight-1)break;
@@ -807,7 +814,7 @@ function fangguoPage(cmd) {
         .some(r=>clean(r.children[cols[2]])&&!result.has(clean(r.children[cols[2]]))),"批次翻页未完成",12000);
     }
     check();
-    if(result.size!==n||total()!==n||busy())fail("批次数量变化，请重查");
+    if(result.size!==n||total()!==n||busy())return changed("批次数量变化，请重查");
     return {factory:id,rows:[...result.values()]};
   }
   async function run(){

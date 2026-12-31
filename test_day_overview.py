@@ -173,6 +173,52 @@ class DailyChecks(TestCase):
                 w.close()
                 w.store.db.close()
 
+    def test_batch_changes_retry_before_reporting_failure(self):
+        from tempfile import TemporaryDirectory
+        from pathlib import Path
+        from main import Window, QApplication
+        app = QApplication.instance() or QApplication([])
+        with TemporaryDirectory() as folder:
+            w = Window(Path(folder))
+            try:
+                w.browser = Mock()
+                w.worker.factory_id = "123"
+                w.webstate.setText("已登录")
+                sync = w.browser.factory_views.sync_batches
+                conflict = dict(error="批次内容变化 · Q1 套图 1→2", batchChanged=True)
+                with patch("main.QTimer.singleShot") as timer:
+                    w.sync_batch_list()
+                    sync.call_args.args[2](conflict)
+                    self.assertTrue(w.batch_running)
+                    self.assertNotIn("失败", w.overview.batch_notice)
+                    w.sync_batch_list()
+                    sync.assert_called_once()
+                    timer.call_args.args[-1]()
+                    self.assertEqual(sync.call_count, 2)
+                    sync.call_args.args[2](dict(factory="123", rows=[dict(no="Q1",time="08:00:00")]))
+                    self.assertFalse(w.batch_running)
+                    saved = w.store.get("latest_batch_list", {})
+                    self.assertEqual(saved["rows"][0]["no"], "Q1")
+                    w.sync_batch_list(True)
+                    for _ in range(2):
+                        sync.call_args.args[2](conflict)
+                        timer.call_args.args[-1]()
+                    timer.reset_mock()
+                    sync.call_args.args[2](conflict)
+                    timer.assert_not_called()
+                    self.assertIn("同步失败", w.overview.batch_notice)
+                    self.assertFalse(w.pulls.ready)
+                    self.assertEqual(w.store.get("latest_batch_list", {}), saved)
+                    w.sync_batch_list(True)
+                    sync.call_args.args[2](conflict)
+                    w.worker.factory_id = "456"
+                    timer.call_args.args[-1]()
+                    self.assertFalse(w.batch_running)
+                    self.assertEqual(sync.call_count, 6)
+            finally:
+                w.close()
+                w.store.db.close()
+
     def test_auto_pull_refreshes_after_one_minute_and_rechecks_next_batch(self):
         from tempfile import TemporaryDirectory
         from pathlib import Path
@@ -341,6 +387,16 @@ class DailyChecks(TestCase):
             self.assertIn("第一页", page.evaluate(source, args)["error"])
             self.assertIn("今天全天", page.evaluate(source, dict(args, day="2026-12-29"))["error"])
             page.evaluate("pg.textContent='1'")
+            page.evaluate("""()=>{
+                const row=document.querySelector('tbody tr').cloneNode(true);
+                row.cells[5].textContent='75/85';
+                document.querySelector('tbody').append(row);
+            }""")
+            conflict = page.evaluate(source, args)
+            self.assertTrue(conflict["batchChanged"])
+            self.assertIn("26122803Q", conflict["error"])
+            self.assertIn("套图 74→75", conflict["error"])
+            page.evaluate("document.querySelector('tbody tr:last-child').remove()")
             page.get_by_text("68/85", exact=True).evaluate("cell=>cell.textContent='--'")
             self.assertIn("印刷数量异常", page.evaluate(source, args)["error"])
             page.get_by_text("印刷", exact=True).evaluate("cell=>cell.textContent='其他'")
