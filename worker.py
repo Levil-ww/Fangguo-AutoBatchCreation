@@ -349,13 +349,12 @@ class Worker(QThread):
                     self.expired = True
                     self.message.emit("已到任务截止时间，剩余订单等待后续任务")
                     self.summary.emit("任务截止，未提交剩余批次")
-                self.refresh_session()
+                if not self.stop.is_set():
+                    self.refresh_session()
                 self.done.emit(True)
             except Exception as ex:
-                self.refresh_session()
+                # 失败时先结束本轮，空闲轮询会刷新登录状态。args[3] 是急单分钟数。
                 detail = self.erp.diagnosis(ex)
-                if args[3]:
-                    detail = detail.replace(args[3], "***")
                 self.message.emit("任务中止 · " + detail[:240])
                 if self.store.pending():
                     self.message.emit(
@@ -431,6 +430,7 @@ class Worker(QThread):
         self.verified_codes.clear()
         self.held_orders.clear()
         self.verified_orders.clear()
+        self.check()
         if action == "login":
             self.erp.login()
             if "已登录" not in self.refresh_session():
@@ -585,6 +585,7 @@ class Worker(QThread):
             boundary = next((i for i, r in enumerate(sources) if r.finished_kind), len(sources))
             staged = action == "morning" and mode and boundary > 0 and all(r.finished_kind for r in sources[boundary:])
             for i, r in enumerate(sources):
+                self.check()
                 if self.deadline and datetime.now() >= self.deadline:
                     raise MorningEnded
                 if staged and i == boundary:

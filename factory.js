@@ -2,7 +2,14 @@
 function fangguoPage(cmd) {
   // 硬闸：只有真实提交路径显式带 allowSubmit 才允许按「审核并生成批次」，页面层无法在模拟态误点。
   if(cmd.op==="submit"&&cmd.allowSubmit!==true)return {error:"未获得提交授权，已阻止审核并生成批次"};
-  const sleep=ms=>new Promise(resolve=>setTimeout(resolve,ms));
+  let restoring=false;
+  function checkStop(){
+    if(!restoring && cmd.stopKey && globalThis[cmd.stopKey])throw new Error("已停止");
+  }
+  const sleep=async ms=>{
+    await new Promise(resolve=>setTimeout(resolve,ms));
+    checkStop();
+  };
   const all=(q,root=document)=>Array.from(root.querySelectorAll(q)).filter(e=>e.getClientRects().length&&getComputedStyle(e).visibility!=="hidden");
   const text=e=>(e?.innerText||"").trim();
   const fail=m=>{throw new Error(m)};
@@ -31,6 +38,7 @@ function fangguoPage(cmd) {
     return {factory,dates};
   }
   function guard(){
+    checkStop();
     const current=info(); if(current.factory!==cmd.scope.factory || current.dates.some((d,i)=>d!==cmd.scope.dates[i]))fail("工厂或推单日期已变化，本轮已停止");
     if(Date.now()>cmd.expires)fail("指令已过期");
   }
@@ -403,6 +411,7 @@ function fangguoPage(cmd) {
       if(filtered.some(d=>original.get(d.条码)!==d.订单号))fail("订单列表发生变化：店铺结果与原订单不符");
       return {codes:filtered.map(d=>d.条码)};
     }finally{
+      restoring=true;
       close();
       if(changed){
         await sleep(200);
@@ -870,6 +879,7 @@ function fangguoPage(cmd) {
         return {ready:true,before,after};
       }catch(error){
         if(!picked.size)throw error;
+        restoring=true;
         try{
           guard();
           await uncheck(picked);

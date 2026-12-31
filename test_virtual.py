@@ -93,6 +93,11 @@ class VirtualRows(TestCase):
             self.assertFalse(page.is_checked("#choice"))
             self.assertIn("未找到", page.evaluate(js, dict(op="matchShops", shops=["淘宝/不存在"],
                                                         baseline=baseline))["error"])
+            page.evaluate("choice.addEventListener('change',()=>window.stopTest=true,{once:true})")
+            stopped = page.evaluate(js, dict(op="matchShops", shops=paths, baseline=baseline, stopKey="stopTest"))
+            self.assertEqual(stopped, {"error":"已停止"})
+            self.assertFalse(page.is_checked("#choice"))
+            self.assertEqual(page.locator(".virtual-table-row-tr").count(), 2)
             browser.close()
 
     def test_blank_second_row_after_query(self):

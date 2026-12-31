@@ -26,6 +26,7 @@ class Browser(QWebEngineView):
         self.closed = False
         self.factory_views = FactoryViews(self)
         self.can_commit = lambda: False
+        self.stop_requested = lambda: False
         self.seq = 0
         self.review_day = None
         self.review_attempts = 0
@@ -140,6 +141,8 @@ class Browser(QWebEngineView):
         self.refresh_frame()
         if cmd["op"] == "submit":
             cmd = dict(cmd, commitKey=key + "Commit")
+        elif cmd["op"] in ("query", "matchShops", "prepare"):
+            cmd = dict(cmd, stopKey=key + "Stop")
 
         def poll():
             if self.closed or seq != self.seq:
@@ -147,7 +150,10 @@ class Browser(QWebEngineView):
             if time.time() * 1000 > cmd["expires"]:
                 return error("内置网页响应超时")
             self.refresh_frame()
-            self.page().runJavaScript(f"globalThis.{key} || ''", 1, receive)
+            cancel = ""
+            if "stopKey" in cmd and self.stop_requested():
+                cancel = f"globalThis.{key}Stop=true;"
+            self.page().runJavaScript(cancel + f"globalThis.{key} || ''", 1, receive)
 
         def receive(value):
             if self.closed or seq != self.seq:
@@ -155,7 +161,7 @@ class Browser(QWebEngineView):
             if not value:
                 QTimer.singleShot(100, poll)
                 return
-            self.page().runJavaScript(f"delete globalThis.{key}", 1)
+            self.page().runJavaScript(f"delete globalThis.{key}Stop;delete globalThis.{key}", 1)
             try:
                 result = json.loads(value)
             except (TypeError, ValueError):

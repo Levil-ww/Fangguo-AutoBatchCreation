@@ -7,6 +7,45 @@ from worker import Worker
 
 
 class Results(TestCase):
+    def test_queue_survives_shop_failure_and_stop_with_urgent_minutes(self):
+        with tempfile.TemporaryDirectory() as root:
+            worker = Worker(Path(root))
+            done, logs = [], []
+            worker.done.connect(done.append)
+            worker.message.connect(logs.append)
+            for mode in (1, 0, 1):
+                worker.queue.put(("run", [], mode, 60))
+            worker.queue.put(None)
+            with patch.object(worker, "execute", side_effect=[
+                ValueError("店铺筛选未确认"), InterruptedError("已停止"), None
+            ]), patch.object(worker, "refresh_session") as refresh:
+                worker.run()
+            self.assertEqual(done, [False, False, True])
+            self.assertTrue(any("店铺筛选未确认" in s for s in logs))
+            self.assertTrue(any("已停止" in s for s in logs))
+            refresh.assert_called_once()
+
+    def test_query_error_visible_across_row_until_next_query(self):
+        app = QApplication.instance() or QApplication([])
+        with tempfile.TemporaryDirectory() as root:
+            window = Window(Path(root))
+            try:
+                rule = Rule(reason="多件", materials="双面格,防辣椒油")
+                window.reset_results("模拟运行", [rule])
+                detail = "内置方果 · 查询多件 · 结果总数不可读"
+                window.query_result(0, None, "查询异常", detail)
+                table = window.results
+                self.assertEqual(table.item(0, 4).toolTip(), detail)
+                for col in range(4):
+                    self.assertIn(detail, table.item(0, col).toolTip())
+                self.assertIn(rule.label, table.item(0, 0).toolTip())
+                window.query_result(0, None, "查询中", "")
+                self.assertEqual(table.item(0, 0).toolTip(), rule.label)
+                self.assertEqual(table.item(0, 1).toolTip(), "未获取")
+            finally:
+                window.close()
+                window.store.db.close()
+
     def test_plan_counts_and_reasons(self):
         from worker import production_detail
         now = datetime(2026, 12, 25, 10, 18)

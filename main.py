@@ -532,7 +532,12 @@ class Window(QWidget):
         for j, v in enumerate(values):
             if v is None:
                 v = "未获取"
-            item = cell(v, (detail or status) if j == 4 else None)
+            tooltip = None
+            if j == 4:
+                tooltip = detail or status
+            elif counts is None and detail:
+                tooltip = f"{self.names[i]}\n{status} · {detail}"
+            item = cell(v, tooltip)
             if j == 4:
                 item.setForeground(QColor(status_colors(status)[0]))
                 font = item.font()
@@ -561,6 +566,7 @@ class Window(QWidget):
             self.sync_batch_list()
         if self.tabs.widget(i) is self.pages["方果 ERP"] and self.browser is None:
             self.browser = Browser(self.root, self)
+            self.browser.stop_requested = self.worker.stop.is_set
             self.browser.can_commit = lambda: not (self.worker.stop.is_set() or self.worker.pause.is_set()
                                                     or self.worker.closing.is_set())
             self.factory.addWidget(self.browser, 1)
@@ -1520,6 +1526,8 @@ class Window(QWidget):
         self.bound_scope = None
         self.daily = None
         self.schedule = None
+        if self.busy and not self.worker.stop.is_set():
+            self.log("已收到停止请求，正在结束当前操作并核对勾选状态。")
         self.worker.stop.set()
         self.worker.pause.clear()
         self.lock_schedule(False)

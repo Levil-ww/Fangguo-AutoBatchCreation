@@ -121,6 +121,8 @@ class ConnectedERP:
             return answer
         if "error" in answer:
             error = answer["error"]
+            if error in ("已停止", "已停止；已撤销本轮勾选"):
+                raise InterruptedError(error)
             if op == "status" or any(
                 x in error
                 for x in ("日期已变化", "登录", "原页面", "审核页", "工厂编号")
@@ -314,7 +316,9 @@ class ConnectedERP:
                 shops = spec["shops"]
                 if shops and shops not in shop_codes:
                     self.check()
+                    self.report(f"核对独立批 · {spec['name']} · 店铺 {shops}")
                     answer = self.call("matchShops", shops=shops.split(","), baseline=reply["rows"])
+                    self.check()
                     shop_codes[shops] = set(answer["codes"])
                 hits = 0
                 for i in targets:
